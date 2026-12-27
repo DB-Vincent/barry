@@ -63,6 +63,7 @@ async fn run(ctx: ToolCtx<'_>) -> Result<ToolResult, CoreError> {
         policy,
         grants,
         unsandboxed,
+        key_env,
         approver,
         cancel,
         mut log,
@@ -72,6 +73,7 @@ async fn run(ctx: ToolCtx<'_>) -> Result<ToolResult, CoreError> {
         policy,
         grants,
         unsandboxed,
+        key_env,
         approver,
         cancel,
     };
@@ -199,6 +201,7 @@ struct RunCtx<'a> {
     policy: &'a Policy,
     grants: &'a mut SessionGrants,
     unsandboxed: bool,
+    key_env: &'a [String],
     approver: &'a std::sync::Arc<dyn crate::Approver>,
     cancel: &'a CancellationToken,
 }
@@ -306,10 +309,16 @@ fn sandbox_denied_dir(_result: &ToolResult, command: &str) -> Option<std::path::
 async fn run_bash_direct(
     command: &str,
     timeout_secs: u64,
+    key_env: &[String],
     cancel: &CancellationToken,
 ) -> Result<ToolResult, CoreError> {
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(command);
+    // The sandbox passes an allow-list; here only barry's own keys are held
+    // back, because a command may need any other variable.
+    for name in key_env {
+        cmd.env_remove(name);
+    }
     run_bash_command(cmd, timeout_secs, cancel).await
 }
 
@@ -484,7 +493,7 @@ async fn run_bash(
     log: &mut Option<&mut SessionLog>,
 ) -> Result<ToolResult, CoreError> {
     if ctx.unsandboxed {
-        return run_bash_direct(command, timeout_secs, ctx.cancel).await;
+        return run_bash_direct(command, timeout_secs, ctx.key_env, ctx.cancel).await;
     }
 
     let first = execute_bash_sandboxed(

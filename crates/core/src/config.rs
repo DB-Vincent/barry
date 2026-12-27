@@ -199,6 +199,15 @@ impl Config {
             })
     }
 
+    /// The environment variables that hold barry's own API keys. Commands the
+    /// model runs do not get them.
+    #[must_use]
+    pub fn key_env_names(&self) -> Vec<String> {
+        let mut names = vec!["OPENAI_API_KEY".to_string()];
+        names.extend(self.models.values().filter_map(|m| m.api_key_env.clone()));
+        names
+    }
+
     /// Load the user config.
     ///
     /// `$BARRY_CONFIG` wins whenever it is set; otherwise the XDG path is

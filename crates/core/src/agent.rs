@@ -95,6 +95,8 @@ pub struct Agent {
     grants: SessionGrants,
     /// `sandbox.unsandboxed = true`: bash runs without the OS sandbox (#30).
     unsandboxed: bool,
+    /// Variables with barry's own API keys, kept from unsandboxed commands.
+    key_env: Vec<String>,
     history: Vec<Message>,
     /// Working directory this agent works in (#28), captured once instead of
     /// asking the process during a turn.
@@ -190,6 +192,7 @@ impl Agent {
         let budget = BudgetTracker::new(cfg.budgets.clone());
         let context_window = cfg.context_window;
         let unsandboxed = cfg.sandbox_unsandboxed;
+        let key_env = cfg.key_env_names();
         let hooks: Vec<Hook> = cfg
             .hooks
             .iter()
@@ -203,6 +206,7 @@ impl Agent {
             policy,
             grants: SessionGrants::new(),
             unsandboxed,
+            key_env,
             cwd,
             history: Vec::new(),
             system_prompt,
@@ -754,6 +758,7 @@ impl Agent {
                                         policy: &mut self.policy,
                                         grants: &mut self.grants,
                                         unsandboxed: self.unsandboxed,
+                                        key_env: &self.key_env,
                                         approver: &self.approver,
                                         cancel: &cancel,
                                         cwd: &self.cwd,
