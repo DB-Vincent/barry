@@ -164,12 +164,11 @@ proptest! {
         let _ = state.finish(None);
     }
 
-    /// The blocks do not depend on where the reads were split. LF line endings
-    /// and ASCII only: the ignored tests below cover a split CRLF and a split
-    /// multibyte character, which do not hold yet.
+    /// The blocks do not depend on where the reads were split, also not in the
+    /// middle of a character or a line ending.
     #[test]
     fn blocks_do_not_depend_on_read_boundaries(
-        text in "[ -~\\n]{0,200}",
+        text in "([ -~\\n\\r]|\r\n|[é€😀]){0,200}",
         cuts in prop::collection::vec(any::<usize>(), 0..8),
     ) {
         let whole = blocks_for(text.as_bytes(), &[]);
@@ -236,25 +235,17 @@ fn oversized_tool_call_index_is_ignored() {
     assert_eq!(calls[0].id, "ok");
 }
 
-/// Known bug: a CRLF split across two reads is normalised twice, so the lone
-/// `\r` at the end of the first read becomes a `\n` and the `\n` at the start of
-/// the second read adds another. That fakes a blank line and dispatches the
-/// event early, splitting what should be one event with two data lines. Run
-/// with `--ignored` to reproduce.
+/// A CR at the end of a read waits for the next one. Taken as a line ending of
+/// its own, it would fake a blank line and dispatch the event early.
 #[test]
-#[ignore = "fails until a trailing CR is held back until the next read"]
 fn crlf_split_across_reads_is_one_line_ending() {
     let wire = b"data: a\r\ndata: b\r\n\r\n";
     let cr = wire.iter().position(|b| *b == b'\r').unwrap();
     assert_eq!(blocks_for(wire, &[]), blocks_for(wire, &[cr + 1]));
 }
 
-/// Known bug: `feed` decodes each read with `from_utf8_lossy`, so a multibyte
-/// character split across two reads turns into U+FFFD. Bytes of an incomplete
-/// sequence should be buffered until the rest arrives. Run with `--ignored`
-/// to reproduce.
+/// The bytes of an incomplete character wait for the rest.
 #[test]
-#[ignore = "fails until the parser buffers incomplete UTF-8 sequences"]
 fn multibyte_characters_survive_a_split_read() {
     let wire = "data: {\"choices\":[{\"delta\":{\"content\":\"\u{20ac}\"}}]}\n\n".as_bytes();
     let euro = wire.iter().position(|b| *b == 0xe2).unwrap();

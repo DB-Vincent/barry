@@ -19,18 +19,26 @@ pub(crate) enum SseEvent {
 /// Buffers raw bytes and yields complete SSE event blocks.
 pub(crate) struct SseParser {
     buffer: String,
+    /// The end of the last read, when it stopped halfway a character or
+    /// between the CR and the LF of one line ending.
+    partial: Vec<u8>,
 }
 
 impl SseParser {
     pub(crate) fn new() -> Self {
         Self {
             buffer: String::new(),
+            partial: Vec::new(),
         }
     }
 
     /// Feed raw bytes and return every complete block (separated by a blank line).
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        self.partial.extend_from_slice(bytes);
+        let rest = self.partial.split_off(complete_len(&self.partial));
+        self.buffer
+            .push_str(&String::from_utf8_lossy(&self.partial));
+        self.partial = rest;
         self.normalize_line_endings();
 
         let mut blocks = Vec::new();
@@ -51,6 +59,8 @@ impl SseParser {
 
     /// Return whatever is left when the connection closes without a trailing blank line.
     pub(crate) fn flush(&mut self) -> Vec<String> {
+        let rest = std::mem::take(&mut self.partial);
+        self.buffer.push_str(&String::from_utf8_lossy(&rest));
         self.normalize_line_endings();
         let block = std::mem::take(&mut self.buffer);
         if block.trim().is_empty() {
@@ -60,13 +70,34 @@ impl SseParser {
         }
     }
 
-    /// SSE allows CRLF, LF and lone CR. A CR may be split across two reads,
-    /// so normalise the whole buffer each feed instead of per chunk.
+    /// SSE allows CRLF, LF and lone CR. `feed` holds back a CR at the end of
+    /// a read, so a CRLF split across two reads arrives here whole.
     fn normalize_line_endings(&mut self) {
         if self.buffer.contains('\r') {
             self.buffer = self.buffer.replace("\r\n", "\n").replace('\r', "\n");
         }
     }
+}
+
+/// How many of `bytes` can be decoded now. A CR at the end may be half a CRLF,
+/// and the last character may still miss bytes; both wait for the next read.
+/// Bytes that no later read can make valid are not held back.
+fn complete_len(bytes: &[u8]) -> usize {
+    if bytes.last() == Some(&b'\r') {
+        return bytes.len() - 1;
+    }
+    // The first byte of a character is at most three bytes from the end when
+    // the character is incomplete.
+    let tail = bytes.len().saturating_sub(3);
+    for start in tail..bytes.len() {
+        if let Err(err) = std::str::from_utf8(&bytes[start..])
+            && err.valid_up_to() == 0
+            && err.error_len().is_none()
+        {
+            return start;
+        }
+    }
+    bytes.len()
 }
 
 /// Parse one event block: collect its `data:` lines and decode the payload.
