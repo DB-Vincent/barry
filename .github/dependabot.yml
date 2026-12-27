@@ -1,0 +1,40 @@
+# Weekly dependency updates. Small ones come together in one pull request; a
+# major version gets its own, because it can need code changes.
+#
+# The prefix is `build`, so merging an update does not release a new version by
+# itself (see .github/scripts/release-bump.sh). To ship a security update right
+# away, change the title to `fix(deps): ...` when merging.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # fuzz/ is not a workspace member and has a lock file of its own.
+    directories: ["/", "/fuzz"]
+    schedule:
+      interval: weekly
+    # Leave time for a bad or hijacked release to be noticed. Security updates
+    # do not wait.
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-minor:
+        update-types: [minor, patch]
+    ignore:
+      # Patched in vendor/; see PATCHES.md there before updating it.
+      - dependency-name: tree-sitter-bash
+    commit-message:
+      prefix: build
+      include: scope
+
+  # Actions are pinned by commit; Dependabot updates the hash and its comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
