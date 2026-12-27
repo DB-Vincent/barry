@@ -66,6 +66,14 @@ const KEEP_RECENT_TURNS: usize = 2;
 /// Compactions allowed in one `run_turn` (PLAN 6.4).
 const MAX_COMPACTIONS_PER_TURN: u64 = 3;
 
+/// The user message sent after a reply reached the output limit.
+const CONTINUE_PROMPT: &str = "Your reply was cut off at the output limit. Continue where it \
+    stopped. A tool call that was cut off did not run: make it again, in smaller parts.";
+
+/// Cut-off replies in a row before the run fails. A model that cannot finish a
+/// reply in this many tries will not finish it in more.
+const MAX_CUT_OFF_REPLIES: u32 = 3;
+
 /// What `maybe_compact` did to the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactOutcome {
@@ -580,6 +588,7 @@ impl Agent {
         self.budget = BudgetTracker::new(self.cfg.budgets.clone());
         self.stats = RunStats::default();
 
+        let mut cut_off_replies = 0;
         for _turn in 0..self.cfg.max_turns {
             if let Some(exceeded) = self.budget.exceeded() {
                 return self.stop_for_budget(exceeded, &mut events).await;
@@ -640,10 +649,23 @@ impl Agent {
                             .map_err(|_| CoreError::ChannelClosed)?;
                     }
                     LlmEvent::Done {
-                        message,
+                        mut message,
                         stop,
                         usage,
                     } => {
+                        let mut has_text = true;
+                        if stop == StopReason::Length
+                            && let Message::Assistant {
+                                content,
+                                tool_calls,
+                                ..
+                            } = &mut message
+                        {
+                            // Calls without results make the history invalid,
+                            // and the last one may miss half its arguments.
+                            tool_calls.clear();
+                            has_text = content.is_some();
+                        }
                         if let Some(usage) = &usage {
                             let total = self.stats.usage.get_or_insert(Usage {
                                 input_tokens: 0,
@@ -660,7 +682,13 @@ impl Agent {
                             input_tokens: request_bytes / 4,
                             output_tokens: message_bytes(&message) / 4,
                         }));
-                        self.history.push(message.clone());
+                        // Servers refuse an assistant message with nothing in it.
+                        if has_text {
+                            self.history.push(message.clone());
+                            self.log(EntryKind::Message {
+                                message: message.clone(),
+                            });
+                        }
                         // A reported usage replaces the byte estimate for
                         // everything up to this response (#23).
                         if let Some(usage) = usage.clone() {
@@ -669,11 +697,33 @@ impl Agent {
                             self.bytes_at_response = self.history_bytes();
                         }
                         self.last_usage = usage;
-                        self.log(EntryKind::Message {
-                            message: message.clone(),
-                        });
 
+                        if stop == StopReason::Length {
+                            cut_off_replies += 1;
+                        } else {
+                            cut_off_replies = 0;
+                        }
                         match stop {
+                            StopReason::Length if cut_off_replies > MAX_CUT_OFF_REPLIES => {
+                                return Err(CoreError::Provider(format!(
+                                    "the reply reached the output limit {cut_off_replies} times in a row"
+                                )));
+                            }
+                            StopReason::Length => {
+                                let notice =
+                                    "reply reached the output limit; asking the model to continue"
+                                        .to_string();
+                                events
+                                    .send(Event::Notice(notice.clone()))
+                                    .await
+                                    .map_err(|_| CoreError::ChannelClosed)?;
+                                self.log(EntryKind::Notice { text: notice });
+                                let message = Message::User {
+                                    content: CONTINUE_PROMPT.to_string(),
+                                };
+                                self.history.push(message.clone());
+                                self.log(EntryKind::Message { message });
+                            }
                             StopReason::Stop => {
                                 events
                                     .send(Event::TurnFinished {

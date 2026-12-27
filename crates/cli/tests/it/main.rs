@@ -21,4 +21,5 @@ mod bc_budgets_cli;
 mod bc_codex_provider;
 mod bc_exit_codes;
 mod bc_openai_api_key;
+mod bc_output_limit;
 mod bc_subscription;
