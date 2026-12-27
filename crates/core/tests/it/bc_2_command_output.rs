@@ -55,3 +55,47 @@ async fn a_timeout_keeps_the_output_so_far() {
     assert!(result.contains("stdout: 3 tests failed"), "{result}");
     assert!(result.contains("stderr: a warning"), "{result}");
 }
+
+/// Given a command leaves a process in the background, then the result comes
+/// at once and says so, and the process survives writing to its output.
+#[tokio::test]
+async fn a_background_process_does_not_block_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("alive");
+    let command = format!(
+        "(sleep 1; echo late; echo later; touch {}) & echo started",
+        mark.display()
+    );
+    let start = std::time::Instant::now();
+    let result = result_of(&command, 30).await;
+    assert!(start.elapsed().as_millis() < 900, "{:?}", start.elapsed());
+    assert!(result.contains("exit_code: 0"), "{result}");
+    assert!(result.contains("stdout: started"), "{result}");
+    assert!(
+        result.contains("still running in the background"),
+        "{result}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(mark.exists(), "the process was killed by its own output");
+}
+
+/// Given a command that finishes normally, then no such note is added.
+#[tokio::test]
+async fn a_finished_command_has_no_background_note() {
+    let result = result_of("sleep 0.1 & wait; echo done", 30).await;
+    assert!(result.contains("stdout: done"), "{result}");
+    assert!(!result.contains("background"), "{result}");
+}
+
+/// Given barry's runtime ends, then what still runs in the background ends too.
+#[test]
+fn a_background_process_ends_with_barry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("alive");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let command = format!("(sleep 1; touch {}) & echo started", mark.display());
+    runtime.block_on(result_of(&command, 30));
+    drop(runtime);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(!mark.exists());
+}
