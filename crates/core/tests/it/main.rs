@@ -51,6 +51,7 @@ mod bc_6_4_usage_accounting;
 mod bc_6_6_compaction_log_entry;
 mod bc_6_7_compact_command;
 mod bc_6_7_tool_output_redaction;
+mod bc_6_8_long_run;
 mod bc_budgets;
 mod bc_err_sources;
 mod bc_hook_pre_tool_use;
