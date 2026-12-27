@@ -312,8 +312,7 @@ pub(crate) fn replay_history(path: &Path) -> Result<Vec<Message>, SessionError> 
         source,
     })?;
 
-    let mut messages: Vec<(u64, Message)> = Vec::new();
-    let mut removed: Vec<(u64, u64)> = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
 
     for (index, line) in content
         .split('\n')
@@ -327,22 +326,28 @@ pub(crate) fn replay_history(path: &Path) -> Result<Vec<Message>, SessionError> 
         match entry.kind {
             EntryKind::Message { message } => {
                 if !matches!(message, Message::System { .. }) {
-                    messages.push((entry.seq, message));
+                    messages.push(message);
                 }
             }
             EntryKind::Compaction {
-                removed_seq_range, ..
-            } => removed.push((removed_seq_range[0], removed_seq_range[1])),
+                removed_seq_range: [start, end],
+                summary,
+            } => {
+                // The range counts messages in the history at that moment, not
+                // log entries, so repeating the steps in order restores it.
+                let index = |at: u64| {
+                    usize::try_from(at).map_or(messages.len(), |at| at.min(messages.len()))
+                };
+                let (start, end) = (index(start), index(end));
+                if start <= end {
+                    messages.splice(start..end, [crate::agent::summary_message(&summary)]);
+                }
+            }
             _ => {}
         }
     }
 
-    messages.retain(|(seq, _)| {
-        !removed
-            .iter()
-            .any(|(start, end)| seq >= start && seq <= end)
-    });
-    Ok(messages.into_iter().map(|(_, message)| message).collect())
+    Ok(messages)
 }
 
 /// The directory where sessions live: `$XDG_STATE_HOME/barry/sessions` or
