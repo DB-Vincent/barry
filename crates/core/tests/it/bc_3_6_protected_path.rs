@@ -116,6 +116,7 @@ async fn bc_3_6_protected_path_inside_cwd_asks() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         approver,

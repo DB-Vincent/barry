@@ -30,8 +30,12 @@ pub enum LlmEvent {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LlmError {
-    #[error("auth error for provider {provider}")]
-    Auth { provider: String },
+    #[error("auth error for provider {provider}{}", explained(.message))]
+    Auth {
+        provider: String,
+        /// What the server said, as in [`LlmError::UnexpectedStatus`].
+        message: Option<String>,
+    },
     /// No usable Anthropic credentials. Never carries token or CLI output.
     #[error("could not obtain Anthropic credentials; run `/auth login anthropic`")]
     Credentials,
@@ -41,15 +45,25 @@ pub enum LlmError {
     /// The endpoint URL could not be joined with the request path.
     #[error("transport error: invalid endpoint URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
-    /// The server answered with a non-success status. The body is dropped on
-    /// purpose: it may echo the API key.
-    #[error("transport error: unexpected status: {status}")]
-    UnexpectedStatus { status: u16 },
+    /// The server answered with a non-success status. Of the body only the
+    /// error message is kept, shortened and with the API key masked: a server
+    /// may echo it.
+    #[error("transport error: unexpected status: {status}{}", explained(.message))]
+    UnexpectedStatus {
+        status: u16,
+        message: Option<String>,
+    },
     /// The response body failed while streaming.
     #[error("stream error: {0}")]
     Stream(#[source] reqwest::Error),
     #[error("cancelled")]
     Cancelled,
+}
+
+fn explained(message: &Option<String>) -> String {
+    message
+        .as_ref()
+        .map_or_else(String::new, |message| format!(": {message}"))
 }
 
 /// A streaming LLM provider.

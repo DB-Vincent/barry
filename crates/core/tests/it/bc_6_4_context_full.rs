@@ -80,6 +80,7 @@ async fn bc_6_4_a_context_that_cannot_shrink_ends_the_turn() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         Arc::new(AlwaysAllow),

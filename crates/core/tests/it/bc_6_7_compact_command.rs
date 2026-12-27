@@ -81,6 +81,7 @@ async fn bc_6_7_compact_forces_compaction() {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     };
 
     let provider = Arc::new(RecordingProvider::new(vec![
@@ -130,6 +131,7 @@ async fn bc_6_7_compact_nothing_to_compact() {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     };
     let mut agent = Agent::new(
         config,

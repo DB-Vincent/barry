@@ -91,7 +91,7 @@ async fn bc_1_6_401_auth_error_no_key_leak() {
 
     let err_text = err.to_string();
     assert!(
-        matches!(&err, LlmError::Auth { provider } if provider == "openai"),
+        matches!(&err, LlmError::Auth { provider, .. } if provider == "openai"),
         "expected Auth error naming the provider, got {err_text}"
     );
     assert!(

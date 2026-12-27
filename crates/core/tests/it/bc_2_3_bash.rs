@@ -108,6 +108,7 @@ async fn bc_2_3_bash_exit_1_continues_turn() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,

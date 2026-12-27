@@ -8,6 +8,9 @@ use serde_json::Value;
 
 use crate::LlmEvent;
 
+/// The stop reason of a reply whose connection closed halfway.
+pub(crate) const CLOSED_EARLY: &str = "the connection closed before the reply was complete";
+
 /// One parsed SSE event block.
 pub(crate) enum SseEvent {
     /// A JSON payload (`data: {...}`).
@@ -19,18 +22,26 @@ pub(crate) enum SseEvent {
 /// Buffers raw bytes and yields complete SSE event blocks.
 pub(crate) struct SseParser {
     buffer: String,
+    /// The end of the last read, when it stopped halfway a character or
+    /// between the CR and the LF of one line ending.
+    partial: Vec<u8>,
 }
 
 impl SseParser {
     pub(crate) fn new() -> Self {
         Self {
             buffer: String::new(),
+            partial: Vec::new(),
         }
     }
 
     /// Feed raw bytes and return every complete block (separated by a blank line).
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        self.partial.extend_from_slice(bytes);
+        let rest = self.partial.split_off(complete_len(&self.partial));
+        self.buffer
+            .push_str(&String::from_utf8_lossy(&self.partial));
+        self.partial = rest;
         self.normalize_line_endings();
 
         let mut blocks = Vec::new();
@@ -51,6 +62,8 @@ impl SseParser {
 
     /// Return whatever is left when the connection closes without a trailing blank line.
     pub(crate) fn flush(&mut self) -> Vec<String> {
+        let rest = std::mem::take(&mut self.partial);
+        self.buffer.push_str(&String::from_utf8_lossy(&rest));
         self.normalize_line_endings();
         let block = std::mem::take(&mut self.buffer);
         if block.trim().is_empty() {
@@ -60,13 +73,34 @@ impl SseParser {
         }
     }
 
-    /// SSE allows CRLF, LF and lone CR. A CR may be split across two reads,
-    /// so normalise the whole buffer each feed instead of per chunk.
+    /// SSE allows CRLF, LF and lone CR. `feed` holds back a CR at the end of
+    /// a read, so a CRLF split across two reads arrives here whole.
     fn normalize_line_endings(&mut self) {
         if self.buffer.contains('\r') {
             self.buffer = self.buffer.replace("\r\n", "\n").replace('\r', "\n");
         }
     }
+}
+
+/// How many of `bytes` can be decoded now. A CR at the end may be half a CRLF,
+/// and the last character may still miss bytes; both wait for the next read.
+/// Bytes that no later read can make valid are not held back.
+fn complete_len(bytes: &[u8]) -> usize {
+    if bytes.last() == Some(&b'\r') {
+        return bytes.len() - 1;
+    }
+    // The first byte of a character is at most three bytes from the end when
+    // the character is incomplete.
+    let tail = bytes.len().saturating_sub(3);
+    for start in tail..bytes.len() {
+        if let Err(err) = std::str::from_utf8(&bytes[start..])
+            && err.valid_up_to() == 0
+            && err.error_len().is_none()
+        {
+            return start;
+        }
+    }
+    bytes.len()
 }
 
 /// Parse one event block: collect its `data:` lines and decode the payload.
@@ -123,6 +157,9 @@ pub(crate) struct StreamState {
     tool_calls: Vec<ToolCallAccumulator>,
     stop: Option<StopReason>,
     usage: Option<Usage>,
+    /// The server gave a finish reason, also one barry does not know.
+    finished: bool,
+    error: Option<String>,
 }
 
 impl StreamState {
@@ -133,6 +170,8 @@ impl StreamState {
             tool_calls: Vec::new(),
             stop: None,
             usage: None,
+            finished: false,
+            error: None,
         }
     }
 
@@ -142,6 +181,16 @@ impl StreamState {
 
         if let Some(usage) = parse_usage(chunk) {
             self.usage = Some(usage);
+        }
+
+        // Keep only the error type; the message text is not trusted.
+        if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+            let kind = error
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            self.error = Some(format!("provider stream error: {kind}"));
+            return events;
         }
 
         // A usage-only chunk has an empty choices array.
@@ -176,25 +225,45 @@ impl StreamState {
             }
         }
 
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
-            && let Some(stop) = map_finish_reason(reason)
-        {
-            self.stop = Some(stop);
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finished = true;
+            if let Some(stop) = map_finish_reason(reason) {
+                self.stop = Some(stop);
+            }
         }
 
         events
     }
 
+    /// The server reported an error, so nothing useful follows.
+    pub(crate) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// Finish after the connection closed without `[DONE]`. Some servers never
+    /// send that marker, so a finish reason is enough to call it complete.
+    pub(crate) fn finish_closed(self) -> LlmEvent {
+        let cut = (!self.finished && self.error.is_none())
+            .then(|| StopReason::Error(CLOSED_EARLY.to_string()));
+        self.finish(cut)
+    }
+
     /// Consume the state and produce the single terminal `Done` event.
     /// `forced` overrides the server's stop reason (cancellation, timeout...).
     pub(crate) fn finish(self, forced: Option<StopReason>) -> LlmEvent {
-        let tool_calls: Vec<ToolCall> = self
+        let mut tool_calls: Vec<ToolCall> = self
             .tool_calls
             .iter()
             .filter_map(ToolCallAccumulator::to_tool_call)
             .collect();
 
-        let mut stop = forced.or(self.stop).unwrap_or(StopReason::Stop);
+        let error = self.error.map(StopReason::Error);
+        let mut stop = forced.or(error).or(self.stop).unwrap_or(StopReason::Stop);
+        // A call from a broken reply may be cut short: it must not run, and
+        // it would stay unanswered in the history.
+        if matches!(stop, StopReason::Error(_)) {
+            tool_calls.clear();
+        }
         // Some servers say "stop" even when tool calls are present (BC-1.4).
         if stop == StopReason::Stop && !tool_calls.is_empty() {
             stop = StopReason::ToolCalls;

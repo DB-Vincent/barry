@@ -24,6 +24,22 @@ pub mod testing {
     pub use crate::redact::Redactor;
 }
 
+/// Keep other processes of this user out of barry's memory and environment.
+///
+/// A command without the OS sandbox runs as the same user, so it could read
+/// the API key from `/proc/<barry>/environ` even when its own environment does
+/// not have it. Programs barry starts are not affected.
+///
+/// # Errors
+///
+/// Returns the error of the system call. Only Linux needs it; elsewhere this
+/// does nothing.
+pub fn protect_process() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    Ok(())
+}
+
 /// A boxed future, as returned by [`Approver::decide`].
 pub use futures::future::BoxFuture;
 

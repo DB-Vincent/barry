@@ -207,9 +207,23 @@ With `--json`, the last line is a `RunSummary` event. It is not printed when bar
 
 Headless mode never prompts for approval: an action that needs approval is denied, and the model is told that approval is unavailable in headless mode.
 
+#### Running inside a sandbox of its own
+
+Where barry itself runs in an isolated container without credentials, the config can approve what would otherwise need a person:
+
+```toml
+[sandbox]
+unsandboxed = true   # the container is the sandbox
+
+[approvals]
+headless = "allow"   # default "deny"
+```
+
+This approves every write and command that no rule denies, including writes to protected paths and outside the current directory, so do not use it on your own machine. Deny rules and read-deny paths still apply, and with the OS sandbox on it is never widened. Treat deny rules as a guard against mistakes here, not as the boundary: a command too complex for barry to analyse, such as one with `$(...)`, normally asks, so with this setting it runs. Approved actions are logged with `decided_by` set to `rule:approvals.headless`. The setting has no effect on the REPL or on a run with `--approval-file`.
+
 #### Scoped approvals for autonomous runs
 
-`--approval-file` lets a headless run approve a fixed list of actions. The default is deny: anything not listed is refused, an empty file approves nothing, and there is no allow-all setting. A typo or unknown key is a config error (exit 2).
+`--approval-file` lets a headless run approve a fixed list of actions. Anything not listed is refused, and an empty file approves nothing. A typo or unknown key is a config error (exit 2).
 
 ```toml
 [[allow]]
@@ -254,7 +268,7 @@ Running `barry` with no `-p` starts a minimal line REPL in the current working d
 | Command | Meaning |
 |---------|---------|
 | `/exit` | Quit |
-| `/compact` | Force context compaction (not implemented until M6) |
+| `/compact` | Force context compaction |
 | `/grants` | List path grants |
 | `/model <name>` | Switch model for the next request |
 | `/auth login\|status\|logout anthropic\|codex` | Manage account sign-in without sending a model request |
@@ -292,9 +306,24 @@ price_output_per_mtok = 3.0   # USD per million output tokens
 
 When a limit is exceeded the run ends with a notice and `StopReason::BudgetExceeded` (`{"BudgetExceeded":"Tokens"|"Cost"|"WallClock"|"BashTime"}` in `--json` output). Limits are checked between steps, so a run can overshoot by one model request or one command; tool calls that were pending are answered as not run. Token counts come from the provider's usage report, or are estimated at four bytes per token when the provider reports none. `max_cost_usd` without both prices is a config error (exit 2), because it could never trigger.
 
-The model id comes from `--model` (default `local`) and the endpoint from `BARRY_BASE_URL` (default `http://localhost:11434/v1`).
+Models, the turn limit and the system prompt go at the top of the file:
 
-The rest of the config schema in PLAN 6.8 — `~/.config/barry/config.toml` as the default path, `default_model`/`max_turns`, model profiles, `fs.extra_writable`, `sandbox.env_passthrough`, user rules, and trusted project config — is not implemented yet.
+```toml
+default_model = "main"        # a profile below, or a plain model id
+max_turns = 50                # default
+system_prompt = "..."         # replaces barry's own; AGENTS.md and skills still follow
+
+[models.main]
+id = "org/model"
+base_url = "https://example.com/v1"   # default: $BARRY_BASE_URL
+api_key_env = "MY_API_KEY"            # the variable that holds the key; default none
+context_window = 131072               # default 32768; must be above 16384
+max_output_tokens = 16384             # default 8192
+```
+
+`--model` and `/model` take a profile's name or a plain model id. A plain id uses the defaults and `BARRY_BASE_URL` (default `http://localhost:11434/v1`).
+
+The rest of the config schema in PLAN 6.8 — `compat` in model profiles, `fs.extra_writable`, `sandbox.env_passthrough`, user rules, and trusted project config — is not implemented yet.
 
 ## Security model
 

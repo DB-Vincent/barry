@@ -126,6 +126,7 @@ async fn bc_3_7_read_deny_blocks_secret_and_allows_normal_outside_read() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         no_approver,
@@ -187,6 +188,7 @@ async fn bc_3_7_read_deny_blocks_secret_and_allows_normal_outside_read() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider2.clone(),
         no_approver2.clone(),

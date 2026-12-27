@@ -133,6 +133,7 @@ async fn bc_2_2_edit_unique_match_changes_file() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,
@@ -187,6 +188,7 @@ async fn bc_2_2_edit_non_unique_no_change() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider,
         approver,

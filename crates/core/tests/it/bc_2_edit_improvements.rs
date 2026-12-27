@@ -105,6 +105,7 @@ async fn run(calls: Vec<LlmEvent>) -> Vec<(bool, String)> {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         Arc::new(Yes),

@@ -114,6 +114,7 @@ async fn bc_2_5_large_output_is_truncated() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,

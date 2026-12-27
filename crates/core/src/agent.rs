@@ -16,7 +16,7 @@ use crate::budget::{BudgetTracker, Exceeded};
 use crate::config::Config;
 use crate::context::truncate::truncate;
 use crate::hooks::Hook;
-use crate::prompt::{PromptContext, system_prompt};
+use crate::prompt::{PromptContext, custom_prompt, system_prompt};
 use crate::redact::Redactor;
 use crate::session::{self, EntryKind, SessionLog, decided_by_label, decision_label};
 use crate::tools::agent::{NAME as AGENT_TOOL, SubAgentApprover, instructions};
@@ -67,8 +67,28 @@ const SUMMARISE_PROMPT: &str = "Summarise the conversation so far for continuing
 /// longer see.
 const KEEP_RECENT_TURNS: usize = 2;
 
-/// Compactions allowed in one `run_turn` (PLAN 6.4).
-const MAX_COMPACTIONS_PER_TURN: u64 = 3;
+/// The start of the message that stands in for summarised messages.
+pub(crate) const SUMMARY_HEADING: &str = "[Summary of earlier conversation]";
+
+/// The message that replaces summarised messages, in a run and on resume.
+pub(crate) fn summary_message(summary: &str) -> Message {
+    Message::User {
+        content: format!("{SUMMARY_HEADING}\n{summary}"),
+    }
+}
+
+/// The part of `tokens` that `bytes` out of `total_bytes` stand for.
+fn share(tokens: u64, bytes: u64, total_bytes: u64) -> u64 {
+    tokens.saturating_mul(bytes) / total_bytes.max(1)
+}
+
+/// The user message sent after a reply reached the output limit.
+const CONTINUE_PROMPT: &str = "Your reply was cut off at the output limit. Continue where it \
+    stopped. A tool call that was cut off did not run: make it again, in smaller parts.";
+
+/// Cut-off replies in a row before the run fails. A model that cannot finish a
+/// reply in this many tries will not finish it in more.
+const MAX_CUT_OFF_REPLIES: u32 = 3;
 
 /// Model requests a sub-agent may make (PLAN 6.6).
 const SUB_AGENT_TURNS: u64 = 20;
@@ -108,6 +128,8 @@ pub struct Agent {
     grants: SessionGrants,
     /// `sandbox.unsandboxed = true`: bash runs without the OS sandbox (#30).
     unsandboxed: bool,
+    /// Variables with barry's own API keys, kept from unsandboxed commands.
+    key_env: Vec<String>,
     history: Vec<Message>,
     /// Working directory this agent works in (#28), captured once instead of
     /// asking the process during a turn.
@@ -116,8 +138,9 @@ pub struct Agent {
     system_prompt: String,
     /// Context window (tokens) used for compaction heuristics.
     context_window: u64,
-    /// Number of compactions performed in the current `run_turn` (PLAN 6.4).
-    compactions: u64,
+    /// Where the request being answered is in `history`. Compaction inside a
+    /// turn keeps it verbatim.
+    turn_start: usize,
     /// Usage the provider reported for the last response (#23).
     last_usage: Option<Usage>,
     /// Input tokens the provider reported for the last response (#23).
@@ -193,18 +216,23 @@ impl Agent {
         let project_skills = git_root.join(".barry/skills");
         let skills_section = crate::context::skills_section(&global_skills, &project_skills);
 
-        let system_prompt = system_prompt(&PromptContext {
+        let facts = PromptContext {
             cwd: &cwd,
             os: std::env::consts::OS,
             date: &date,
             agents_md_section: &agents_md_section,
             skills_section: &skills_section,
-        });
+        };
+        let system_prompt = match &cfg.system_prompt {
+            Some(own) => custom_prompt(own, &facts),
+            None => system_prompt(&facts),
+        };
 
         cfg.budgets.validate().map_err(CoreError::Config)?;
         let budget = BudgetTracker::new(cfg.budgets.clone());
         let context_window = cfg.context_window;
         let unsandboxed = cfg.sandbox_unsandboxed;
+        let key_env = cfg.key_env_names();
         let hooks: Vec<Hook> = cfg
             .hooks
             .iter()
@@ -218,11 +246,12 @@ impl Agent {
             policy,
             grants: SessionGrants::new(),
             unsandboxed,
+            key_env,
             cwd,
             history: Vec::new(),
             system_prompt,
             context_window,
-            compactions: 0,
+            turn_start: 0,
             last_usage: None,
             last_input_tokens: 0,
             last_output_tokens: 0,
@@ -369,7 +398,8 @@ impl Agent {
 
     /// Compaction threshold: context window minus a safety reserve.
     fn compaction_threshold(&self) -> u64 {
-        self.context_window.saturating_sub(16_384)
+        self.context_window
+            .saturating_sub(crate::config::CONTEXT_RESERVE)
     }
 
     /// Replace the content of older Tool messages with a clearance marker,
@@ -389,6 +419,7 @@ impl Agent {
         if tool_tokens <= KEEP_TOKENS {
             return;
         }
+        let before = (self.estimate_tokens(), self.history_bytes());
         let mut remaining = tool_tokens;
         for (i, bytes) in tool_indices {
             if remaining <= KEEP_TOKENS {
@@ -402,6 +433,28 @@ impl Agent {
                 });
             }
         }
+        self.rebase_estimate(before);
+    }
+
+    /// Correct the token estimate after the history was rewritten. The
+    /// provider's last report still counts what is gone now, so without this
+    /// nothing would seem to have been freed until the next response.
+    fn rebase_estimate(&mut self, (tokens, bytes): (u64, u64)) {
+        let now = self.history_bytes();
+        let freed = share(
+            tokens,
+            bytes.saturating_sub(now),
+            bytes + self.fixed_bytes(),
+        );
+        self.last_input_tokens = tokens.saturating_sub(freed) + now.saturating_sub(bytes) / 4;
+        self.last_output_tokens = 0;
+        self.bytes_at_response = now;
+    }
+
+    /// Bytes of every request that are not in the history.
+    fn fixed_bytes(&self) -> u64 {
+        let tools = serde_json::to_string(&tool_specs(self.tools)).map_or(0, |specs| specs.len());
+        (self.system_prompt.len() + tools) as u64
     }
 
     /// Run compaction before building an LLM request (PLAN 6.4).
@@ -425,18 +478,55 @@ impl Agent {
         }
 
         // Steps 2-3: summarise, but only what is older than the turns the
-        // model still needs (#21).
-        if self.compactions >= MAX_COMPACTIONS_PER_TURN {
-            return Ok(CompactOutcome::ContextFull);
+        // model still needs (#21). When that is not enough, one long request
+        // fills the context by itself: summarise its older steps too.
+        let older_turns = 0..self.compaction_split(KEEP_RECENT_TURNS);
+        if self.summarise(older_turns, cancel).await?
+            && self.estimate_tokens() <= self.compaction_threshold()
+        {
+            return Ok(CompactOutcome::Compacted);
         }
-        if self.summarise(KEEP_RECENT_TURNS, cancel).await? {
-            self.compactions += 1;
-            Ok(CompactOutcome::Compacted)
-        } else {
-            // Nothing old enough to summarise, or no summary came back: there
-            // is no safe way to shrink the context further.
-            Ok(CompactOutcome::ContextFull)
+        let older_steps = self.older_steps();
+        if self.summarise(older_steps, cancel).await?
+            && self.estimate_tokens() <= self.compaction_threshold()
+        {
+            return Ok(CompactOutcome::Compacted);
         }
+        // Nothing old enough to summarise, no summary came back, or it did not
+        // free enough: there is no safe way to shrink the context further.
+        // Every compaction is followed by a model step, so `max_turns` and the
+        // budgets bound how many a run can make (#22).
+        Ok(CompactOutcome::ContextFull)
+    }
+
+    /// The steps of the current request that a summary can replace: everything
+    /// after the request itself, up to the newest steps. Those stay verbatim,
+    /// as many as fit in half the threshold and always at least one.
+    fn older_steps(&self) -> std::ops::Range<usize> {
+        let first = self.turn_start + 1;
+        // Measured in the tokens the provider counts: code and non-English
+        // text take far more of them than one per four bytes.
+        let total_tokens = self.estimate_tokens();
+        let total_bytes = self.history_bytes() + self.fixed_bytes();
+        let keep_tokens = self.compaction_threshold() / 2;
+        let mut cut = self.history.len();
+        let mut bytes = 0;
+        for i in (first..self.history.len()).rev() {
+            bytes += message_bytes(&self.history[i]);
+            // Cutting anywhere else would part a tool call from its result.
+            if !matches!(self.history[i], Message::Assistant { .. }) {
+                continue;
+            }
+            if cut < self.history.len() && share(total_tokens, bytes, total_bytes) > keep_tokens {
+                break;
+            }
+            cut = i;
+        }
+        // Summarising only the previous summary again would free nothing.
+        if cut <= first + 1 {
+            return first..first;
+        }
+        first..cut
     }
 
     /// Where the summarised region ends: the index of the `keep_turns`-th most
@@ -459,30 +549,29 @@ impl Agent {
         if starts.len() <= keep_turns {
             return 0;
         }
-        starts[starts.len() - keep_turns]
+        starts[starts.len() - keep_turns].min(self.turn_start)
     }
 
     /// Send one non-streaming summarisation request and replace the messages
-    /// before the `keep_turns` newest user turns with a single summary message
-    /// (PLAN 6.4, step 3).
+    /// in `range` with a single summary message (PLAN 6.4, step 3). The model
+    /// also sees what comes before the range, so it knows the request.
     ///
     /// Returns false when there was nothing old enough to summarise or the
     /// provider returned an empty summary: an empty answer must never wipe the
     /// context (#21).
     async fn summarise(
         &mut self,
-        keep_turns: usize,
+        range: std::ops::Range<usize>,
         cancel: &CancellationToken,
     ) -> Result<bool, CoreError> {
-        let split = self.compaction_split(keep_turns);
-        if split == 0 {
+        if range.is_empty() {
             return Ok(false);
         }
 
         let mut messages: Vec<Message> = vec![Message::System {
             content: self.system_prompt.clone(),
         }];
-        messages.extend(self.history[..split].iter().cloned());
+        messages.extend(self.history[..range.end].iter().cloned());
         messages.push(Message::User {
             content: SUMMARISE_PROMPT.to_string(),
         });
@@ -496,7 +585,11 @@ impl Agent {
         let mut summary = String::new();
         while let Some(event) = stream.next().await {
             let event = event?;
-            if let LlmEvent::Done { message, .. } = event {
+            if let LlmEvent::Done { message, stop, .. } = event {
+                // Half a summary must not replace the conversation.
+                if let StopReason::Error(message) = stop {
+                    return Err(CoreError::Provider(message));
+                }
                 if let Message::User { content } | Message::Tool { content, .. } = message {
                     summary = content;
                 } else if let Message::Assistant {
@@ -517,17 +610,17 @@ impl Agent {
             return Ok(false);
         }
 
-        let mut replaced = Vec::with_capacity(self.history.len() - split + 1);
-        replaced.push(Message::User {
-            content: format!("[Summary of earlier conversation]\n{summary}"),
-        });
-        replaced.extend(self.history[split..].iter().cloned());
         // PLAN 6.6: raw messages stay in the log; record what was compacted.
         self.log(EntryKind::Compaction {
-            removed_seq_range: [0, split as u64],
+            removed_seq_range: [range.start as u64, range.end as u64],
             summary: summary.clone(),
         });
-        self.history = replaced;
+        let before = (self.estimate_tokens(), self.history_bytes());
+        if range.end <= self.turn_start {
+            self.turn_start = self.turn_start + 1 - range.len();
+        }
+        self.history.splice(range, [summary_message(&summary)]);
+        self.rebase_estimate(before);
 
         self.log(EntryKind::Notice {
             text: "summarised earlier conversation to save context".to_string(),
@@ -549,7 +642,8 @@ impl Agent {
         if self.history.is_empty() {
             return Ok(false);
         }
-        self.summarise(0, &CancellationToken::new()).await
+        self.summarise(0..self.history.len(), &CancellationToken::new())
+            .await
     }
 
     /// End the run because a budget ran out: tell the user, record it, and
@@ -612,6 +706,7 @@ impl Agent {
                 policy: &self.policy,
                 grants: &mut self.grants,
                 unsandboxed: self.unsandboxed,
+                key_env: &self.key_env,
                 approver: &self.approver,
                 cancel,
                 cwd: &self.cwd,
@@ -714,11 +809,12 @@ impl Agent {
             policy: self.policy.clone(),
             grants: std::mem::take(&mut self.grants),
             unsandboxed: self.unsandboxed,
+            key_env: self.key_env.clone(),
             cwd: self.cwd.clone(),
             history: Vec::new(),
             system_prompt: format!("{}\n\n{}", self.system_prompt, instructions(allow_writes)),
             context_window: self.context_window,
-            compactions: 0,
+            turn_start: 0,
             last_usage: None,
             last_input_tokens: 0,
             last_output_tokens: 0,
@@ -776,6 +872,7 @@ impl Agent {
         let user_message = Message::User {
             content: user_input.to_string(),
         };
+        self.turn_start = self.history.len();
         self.history.push(user_message.clone());
         self.log(EntryKind::Message {
             message: user_message,
@@ -783,6 +880,7 @@ impl Agent {
 
         let tools = tool_specs(self.tools);
 
+        let mut cut_off_replies = 0;
         for _turn in 0..self.cfg.max_turns {
             if let Some(exceeded) = self.budget.exceeded() {
                 return self.stop_for_budget(exceeded, &mut events).await;
@@ -843,10 +941,23 @@ impl Agent {
                             .map_err(|_| CoreError::ChannelClosed)?;
                     }
                     LlmEvent::Done {
-                        message,
+                        mut message,
                         stop,
                         usage,
                     } => {
+                        let mut has_text = true;
+                        if stop == StopReason::Length
+                            && let Message::Assistant {
+                                content,
+                                tool_calls,
+                                ..
+                            } = &mut message
+                        {
+                            // Calls without results make the history invalid,
+                            // and the last one may miss half its arguments.
+                            tool_calls.clear();
+                            has_text = content.is_some();
+                        }
                         if let Some(usage) = &usage {
                             let total = self.stats.usage.get_or_insert(Usage {
                                 input_tokens: 0,
@@ -863,7 +974,13 @@ impl Agent {
                             input_tokens: request_bytes / 4,
                             output_tokens: message_bytes(&message) / 4,
                         }));
-                        self.history.push(message.clone());
+                        // Servers refuse an assistant message with nothing in it.
+                        if has_text {
+                            self.history.push(message.clone());
+                            self.log(EntryKind::Message {
+                                message: message.clone(),
+                            });
+                        }
                         // A reported usage replaces the byte estimate for
                         // everything up to this response (#23).
                         if let Some(usage) = usage.clone() {
@@ -872,11 +989,33 @@ impl Agent {
                             self.bytes_at_response = self.history_bytes();
                         }
                         self.last_usage = usage;
-                        self.log(EntryKind::Message {
-                            message: message.clone(),
-                        });
 
+                        if stop == StopReason::Length {
+                            cut_off_replies += 1;
+                        } else {
+                            cut_off_replies = 0;
+                        }
                         match stop {
+                            StopReason::Length if cut_off_replies > MAX_CUT_OFF_REPLIES => {
+                                return Err(CoreError::Provider(format!(
+                                    "the reply reached the output limit {cut_off_replies} times in a row"
+                                )));
+                            }
+                            StopReason::Length => {
+                                let notice =
+                                    "reply reached the output limit; asking the model to continue"
+                                        .to_string();
+                                events
+                                    .send(Event::Notice(notice.clone()))
+                                    .await
+                                    .map_err(|_| CoreError::ChannelClosed)?;
+                                self.log(EntryKind::Notice { text: notice });
+                                let message = Message::User {
+                                    content: CONTINUE_PROMPT.to_string(),
+                                };
+                                self.history.push(message.clone());
+                                self.log(EntryKind::Message { message });
+                            }
                             StopReason::Stop => {
                                 events
                                     .send(Event::TurnFinished {
@@ -957,6 +1096,7 @@ impl Agent {
                                             policy: &mut self.policy,
                                             grants: &mut self.grants,
                                             unsandboxed: self.unsandboxed,
+                                            key_env: &self.key_env,
                                             approver: &self.approver,
                                             cancel: &cancel,
                                             cwd: &self.cwd,
@@ -1030,6 +1170,9 @@ impl Agent {
                                     .map_err(|_| CoreError::ChannelClosed)?;
                                 return Ok(StopReason::Aborted);
                             }
+                            StopReason::Error(message) => {
+                                return Err(CoreError::Provider(message));
+                            }
                             _ => return Err(CoreError::Provider("unexpected stop reason".into())),
                         }
                     }
@@ -1080,8 +1223,9 @@ impl Agent {
 
     /// Replace the provider after `/model` changes the model id. History and
     /// the system prompt stay as they are.
-    pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+    pub fn set_provider(&mut self, provider: Arc<dyn Provider>, context_window: u64) {
         self.provider = provider;
+        self.context_window = context_window;
     }
 }
 

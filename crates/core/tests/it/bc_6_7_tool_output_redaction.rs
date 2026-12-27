@@ -31,6 +31,7 @@ fn config(redact_tool_output: bool) -> Config {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     }
 }
 

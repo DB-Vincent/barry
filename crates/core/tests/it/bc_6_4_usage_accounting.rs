@@ -87,6 +87,7 @@ async fn bc_6_4_reported_usage_drives_the_context_estimate() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         Arc::new(AlwaysAllow),
