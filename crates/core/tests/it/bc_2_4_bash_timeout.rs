@@ -109,6 +109,7 @@ async fn bc_2_4_bash_timeout_kills_children() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,
@@ -179,6 +180,7 @@ async fn run_sleep_with_timeout(timeout_secs: u64) -> Vec<Event> {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider,
         approver,

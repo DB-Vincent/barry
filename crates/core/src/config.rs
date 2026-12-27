@@ -6,6 +6,7 @@
 //! no warning at all: the user believed they had configured a deny that never
 //! existed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use barry_policy::BashRule;
@@ -35,7 +36,15 @@ pub enum ConfigError {
 /// User configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// A name in `models`, or a model id for the server at `BARRY_BASE_URL`.
     pub default_model: String,
+    /// Model profiles (`[models.<name>]`).
+    pub models: BTreeMap<String, ModelConfig>,
+    /// Replaces barry's own system prompt; AGENTS.md and skills still follow.
+    pub system_prompt: Option<String>,
+    /// Whether a headless run approves what would otherwise need a person.
+    /// Deny rules, read-deny paths and the OS sandbox still apply.
+    pub headless: HeadlessApprovals,
     pub max_turns: u64,
     /// Context window used for compaction heuristics (tokens).
     pub context_window: u64,
@@ -63,6 +72,34 @@ pub struct Config {
     /// Limits for one autonomous run (`[budgets]`).
     pub budgets: Budgets,
 }
+
+/// What a headless run does with an action that needs approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessApprovals {
+    Deny,
+    Allow,
+}
+
+/// A model and where to reach it (`[models.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelConfig {
+    /// The id sent to the provider.
+    pub id: String,
+    /// `None` means `BARRY_BASE_URL` or its default.
+    pub base_url: Option<String>,
+    /// The environment variable that holds the API key.
+    pub api_key_env: Option<String>,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+}
+
+const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_192;
+const DEFAULT_MAX_TURNS: u64 = 50;
+
+/// Tokens of the context window kept free for the reply and for compaction. A
+/// window that is not larger would be compacted before every request.
+pub(crate) const CONTEXT_RESERVE: u64 = 16_384;
 
 /// A single hook: `[[hooks.PreToolUse]]` in the config.
 #[derive(Debug, Clone)]
@@ -114,8 +151,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_model: "local".to_string(),
-            max_turns: 50,
-            context_window: 32_768,
+            models: BTreeMap::new(),
+            system_prompt: None,
+            headless: HeadlessApprovals::Deny,
+            max_turns: DEFAULT_MAX_TURNS,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             // Deny by default: network access and reading credential
             // directories are opt-in, because the output goes to the model
             // and the model may be remote (#10).
@@ -144,6 +184,21 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// The profile called `name`, or that model id with the defaults.
+    #[must_use]
+    pub fn model(&self, name: &str) -> ModelConfig {
+        self.models
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ModelConfig {
+                id: name.to_string(),
+                base_url: None,
+                api_key_env: None,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            })
+    }
+
     /// Load the user config.
     ///
     /// `$BARRY_CONFIG` wins whenever it is set; otherwise the XDG path is
@@ -250,10 +305,43 @@ impl Config {
         };
         budgets.validate().map_err(invalid)?;
 
+        let headless = match file.approvals.headless.as_deref() {
+            None | Some("deny") => HeadlessApprovals::Deny,
+            Some("allow") => HeadlessApprovals::Allow,
+            Some(other) => {
+                return Err(invalid(format!(
+                    "approvals.headless: unknown value {other:?} (expected allow or deny)"
+                )));
+            }
+        };
+        let max_turns = file.max_turns.unwrap_or(DEFAULT_MAX_TURNS);
+        if max_turns == 0 {
+            return Err(invalid("max_turns must be above 0".to_string()));
+        }
+        if file
+            .system_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.trim().is_empty())
+        {
+            return Err(invalid(
+                "system_prompt is empty; leave it out to use barry's own".to_string(),
+            ));
+        }
+        let mut models = BTreeMap::new();
+        for (name, section) in file.models {
+            let model = section
+                .check()
+                .map_err(|message| invalid(format!("models.{name}: {message}")))?;
+            models.insert(name, model);
+        }
+
         Ok(Some(Self {
-            default_model: "local".to_string(),
-            max_turns: 50,
-            context_window: 32_768,
+            default_model: file.default_model.unwrap_or_else(|| "local".to_string()),
+            models,
+            system_prompt: file.system_prompt,
+            headless,
+            max_turns,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             sandbox_network: file.sandbox.network,
             sandbox_unsandboxed: file.sandbox.unsandboxed,
             fs_read_deny: file.fs.read_deny.unwrap_or_else(default_read_deny),
@@ -276,6 +364,11 @@ impl Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct FileConfig {
+    default_model: Option<String>,
+    max_turns: Option<u64>,
+    system_prompt: Option<String>,
+    models: BTreeMap<String, ModelSection>,
+    approvals: ApprovalsSection,
     sandbox: SandboxSection,
     fs: FsSection,
     redaction: RedactionSection,
@@ -284,6 +377,46 @@ struct FileConfig {
     rule: Vec<RuleSection>,
     hooks: HooksSection,
     budgets: BudgetsSection,
+}
+
+/// `[models.<name>]`: see [`ModelConfig`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelSection {
+    id: String,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+}
+
+impl ModelSection {
+    fn check(self) -> Result<ModelConfig, String> {
+        let model = ModelConfig {
+            id: self.id,
+            base_url: self.base_url,
+            api_key_env: self.api_key_env,
+            context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            max_output_tokens: self.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        };
+        if model.id.trim().is_empty() {
+            return Err("id must not be empty".to_string());
+        }
+        if model.context_window <= CONTEXT_RESERVE {
+            return Err(format!("context_window must be above {CONTEXT_RESERVE}"));
+        }
+        if model.max_output_tokens == 0 {
+            return Err("max_output_tokens must be above 0".to_string());
+        }
+        Ok(model)
+    }
+}
+
+/// `[approvals]`: see [`Config::headless`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct ApprovalsSection {
+    headless: Option<String>,
 }
 
 /// `[budgets]`: see [`Budgets`].

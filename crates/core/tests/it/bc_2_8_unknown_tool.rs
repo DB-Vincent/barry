@@ -113,6 +113,7 @@ async fn bc_2_8_unknown_tool_is_ok_false_result() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(LocalApprover),

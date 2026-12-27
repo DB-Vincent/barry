@@ -114,6 +114,7 @@ async fn tool_result_content(name: &str, arguments: serde_json::Value) -> String
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(LocalApprover),

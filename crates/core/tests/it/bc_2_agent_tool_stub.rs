@@ -112,6 +112,7 @@ async fn agent_tool_is_advertised_and_honestly_unavailable() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(LocalApprover),

@@ -93,6 +93,7 @@ fn config_with_window(window: u64) -> barry_core::config::Config {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..barry_core::config::Config::default()
     }
 }
 

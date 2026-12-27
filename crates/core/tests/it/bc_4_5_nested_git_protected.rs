@@ -29,6 +29,7 @@ fn config() -> Config {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     }
 }
 

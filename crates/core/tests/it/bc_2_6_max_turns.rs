@@ -91,6 +91,7 @@ async fn bc_2_6_turn_limit_emits_notice_and_stops() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(LocalApprover),

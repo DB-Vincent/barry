@@ -46,6 +46,19 @@ Working directory: {cwd}. OS: {os}. Date: {date}.
     prompt.trim_end().to_string()
 }
 
+/// The user's own prompt in place of the template, with the same sections after.
+#[must_use]
+pub fn custom_prompt(own: &str, ctx: &PromptContext<'_>) -> String {
+    format!(
+        "{}\n\n{}\n{}",
+        own.trim(),
+        ctx.agents_md_section,
+        ctx.skills_section
+    )
+    .trim_end()
+    .to_string()
+}
+
 /// Today's UTC date as `YYYY-MM-DD`.
 #[must_use]
 pub fn today() -> String {

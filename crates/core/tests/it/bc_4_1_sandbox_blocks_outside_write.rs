@@ -59,6 +59,7 @@ async fn bc_4_1_sandbox_blocks_outside_write_despite_approval() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider,
         approver.clone(),
