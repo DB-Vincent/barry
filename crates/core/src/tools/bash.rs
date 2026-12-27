@@ -394,7 +394,7 @@ async fn run_bash_command_inner(
 
     // Both pipes must be read concurrently: a command that fills the pipe it
     // is not being read from would block until the timeout.
-    let wait = async move {
+    let wait = async {
         let (out_result, err_result) = tokio::join!(
             drain_bounded(&mut stdout, &mut out_capture, child_id),
             drain_bounded(&mut stderr, &mut err_capture, child_id),
@@ -402,7 +402,7 @@ async fn run_bash_command_inner(
         let status = child.wait().await?;
         out_result?;
         err_result?;
-        Ok::<_, std::io::Error>((status, out_capture, err_capture))
+        Ok::<_, std::io::Error>(status)
     };
 
     tokio::select! {
@@ -413,7 +413,7 @@ async fn run_bash_command_inner(
         }
         result = tokio::time::timeout(Duration::from_secs(timeout_secs), wait) => {
             match result {
-                Ok(Ok((status, out_capture, err_capture))) => {
+                Ok(Ok(status)) => {
                     let exit_code = status.code().unwrap_or(-1);
                     let out_limited = out_capture.limited();
                     let err_limited = err_capture.limited();
@@ -445,7 +445,13 @@ async fn run_bash_command_inner(
                     kill_process_group(child_id);
                     Ok(ToolResult::new(
                         false,
-                        format!("timed out after {timeout_secs}s"),
+                        // What it printed so far often says why it hung.
+                        format!(
+                            "timed out after {timeout_secs}s and was killed; output so far:\n\
+                             stdout: {}\nstderr: {}",
+                            out_capture.into_text(),
+                            err_capture.into_text(),
+                        ),
                         format!("bash timed out after {timeout_secs}s"),
                     ))
                 }
