@@ -178,11 +178,16 @@ async fn run_stream(
                             return Ok(());
                         }
                     }
-                    // Connection closed without [DONE]: flush and finish normally.
                     Ok(None) => {
                         let blocks = parser.flush();
-                        process_blocks(&blocks, &mut state, reasoning_field, &mut tx).await?;
-                        send_event(&mut tx, state.finish(None)).await?;
+                        let done =
+                            process_blocks(&blocks, &mut state, reasoning_field, &mut tx).await?;
+                        let last = if done {
+                            state.finish(None)
+                        } else {
+                            state.finish_closed()
+                        };
+                        send_event(&mut tx, last).await?;
                         return Ok(());
                     }
                 }
@@ -203,6 +208,10 @@ async fn process_blocks(
             Some(SseEvent::Data(payload)) => {
                 for event in state.handle(&payload, reasoning_field) {
                     send_event(tx, event).await?;
+                }
+                // An error ends the reply like `[DONE]` does.
+                if state.failed() {
+                    return Ok(true);
                 }
             }
             Some(SseEvent::Done) => return Ok(true),

@@ -184,3 +184,18 @@ fn url_keeps_base_path() {
         "https://example.com/proxy/v1/messages"
     );
 }
+
+#[test]
+fn a_call_from_a_broken_reply_is_dropped() {
+    let mut state = AnthropicState::new();
+    state.handle(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}}));
+    let cut = StopReason::Error("cut".into());
+    let LlmEvent::Done { message, stop, .. } = state.finish(Some(cut.clone())) else {
+        panic!("expected Done");
+    };
+    assert_eq!(stop, cut);
+    let Message::Assistant { tool_calls, .. } = message else {
+        panic!("expected assistant");
+    };
+    assert_eq!(tool_calls, vec![]);
+}

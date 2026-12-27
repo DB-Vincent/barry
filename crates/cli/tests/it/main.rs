@@ -17,6 +17,7 @@ mod bc_5_5_resume_cli;
 mod bc_anthropic_provider;
 mod bc_approval_file;
 mod bc_auth;
+mod bc_broken_stream;
 mod bc_budgets_cli;
 mod bc_codex_provider;
 mod bc_exit_codes;
