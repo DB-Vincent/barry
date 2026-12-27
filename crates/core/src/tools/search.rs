@@ -11,9 +11,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use barry_policy::Policy;
 use barry_protocol::Decision;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
@@ -43,7 +45,8 @@ impl Tool for GlobTool {
                         "type": "string",
                         "description": "Glob such as \"*.rs\" (any depth) or \"src/**/*.rs\""
                     },
-                    "path": { "type": "string", "description": "Directory to search (default: current directory)" }
+                    "path": { "type": "string", "description": "Directory to search (default: current directory)" },
+                    "include_ignored": { "type": "boolean", "description": "Also list files ignored by git (default false)" }
                 },
                 "required": ["pattern"]
             }),
@@ -66,7 +69,8 @@ impl Tool for GrepTool {
                     "pattern": { "type": "string", "description": "Regular expression" },
                     "path": { "type": "string", "description": "File or directory to search (default: current directory)" },
                     "glob": { "type": "string", "description": "Only search files whose path matches this glob" },
-                    "case_insensitive": { "type": "boolean", "description": "Ignore case (default false)" }
+                    "case_insensitive": { "type": "boolean", "description": "Ignore case (default false)" },
+                    "include_ignored": { "type": "boolean", "description": "Also search files ignored by git (default false)" }
                 },
                 "required": ["pattern"]
             }),
@@ -134,6 +138,9 @@ const MAX_FILES_VISITED: usize = 50_000;
 const MAX_GREP_FILE_BYTES: u64 = 1_048_576;
 /// Longest matched line kept in grep output, in characters.
 const MAX_LINE_CHARS: usize = 300;
+/// Added when nothing was found, so the model does not conclude too much.
+const IGNORED_NOTE: &str =
+    " (files ignored by git were skipped; set include_ignored to search them)";
 /// Directories never searched: version-control internals only add noise.
 const SKIPPED_DIRS: &[&str] = &[".git"];
 
@@ -244,20 +251,78 @@ struct Walk {
     files: Vec<Found>,
     /// The visit cap was hit before the tree was exhausted.
     capped: bool,
+    /// Something was skipped because git ignores it.
+    ignored: bool,
+}
+
+/// The gitignore files that apply to a directory, outermost first.
+#[derive(Clone, Default)]
+struct IgnoreRules(Vec<Arc<Gitignore>>);
+
+impl IgnoreRules {
+    /// The rules above `root`, an absolute path. `None` outside a repository,
+    /// and when `root` is itself ignored: naming such a directory means its
+    /// files are wanted.
+    fn above(root: &Path) -> Option<Self> {
+        let repo = root.ancestors().find(|dir| dir.join(".git").exists())?;
+        let mut rules = Self::default();
+        let mut exclude = GitignoreBuilder::new(repo);
+        exclude.add(repo.join(".git/info/exclude"));
+        rules.0.extend(exclude.build().ok().map(Arc::new));
+        let mut dir = repo.to_path_buf();
+        for part in root.strip_prefix(repo).ok()? {
+            rules.enter(&dir);
+            dir.push(part);
+            if rules.ignores(&dir, true) {
+                return None;
+            }
+        }
+        Some(rules)
+    }
+
+    /// Add the rules of `dir` itself. A line git cannot parse is skipped.
+    fn enter(&mut self, dir: &Path) {
+        let file = dir.join(".gitignore");
+        if file.is_file() {
+            self.0.push(Arc::new(Gitignore::new(file).0));
+        }
+    }
+
+    /// Whether git ignores `path`: the innermost file with an opinion wins.
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
+        self.0
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(path, is_dir))
+            .find(|found| !found.is_none())
+            .is_some_and(|found| found.is_ignore())
+    }
 }
 
 /// Walks `root` depth-first in name order, collecting readable regular files.
-/// Read-denied directories are not entered. Symlinks are skipped.
-fn walk_files(root: &Path, policy: &Policy) -> Walk {
+/// Read-denied directories are not entered. Symlinks are skipped, and so is
+/// what git ignores unless `include_ignored`.
+fn walk_files(root: &Path, policy: &Policy, include_ignored: bool) -> Walk {
     let mut walk = Walk {
         files: Vec::new(),
         capped: false,
+        ignored: false,
     };
-    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
-    while let Some(rel_dir) = stack.pop() {
+    // Rules match absolute paths; `root` may be relative.
+    let absolute = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let rules = if include_ignored {
+        None
+    } else {
+        IgnoreRules::above(&absolute)
+    };
+    let mut stack = vec![(PathBuf::new(), rules)];
+    while let Some((rel_dir, mut rules)) = stack.pop() {
         let Ok(read_dir) = fs::read_dir(root.join(&rel_dir)) else {
             continue;
         };
+        if let Some(rules) = &mut rules {
+            rules.enter(&absolute.join(&rel_dir));
+        }
         let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         // Push directories in reverse so they pop in name order.
@@ -271,10 +336,17 @@ fn walk_files(root: &Path, policy: &Policy) -> Walk {
             if file_type.is_symlink() || !readable(policy, &full) {
                 continue;
             }
+            if file_type.is_dir() && SKIPPED_DIRS.iter().any(|d| entry.file_name() == *d) {
+                continue;
+            }
+            if let Some(rules) = &rules
+                && rules.ignores(&absolute.join(&rel), file_type.is_dir())
+            {
+                walk.ignored = true;
+                continue;
+            }
             if file_type.is_dir() {
-                if !SKIPPED_DIRS.iter().any(|d| entry.file_name() == *d) {
-                    dirs.push(rel);
-                }
+                dirs.push((rel, rules.clone()));
             } else if file_type.is_file() {
                 if walk.files.len() >= MAX_FILES_VISITED {
                     walk.capped = true;
@@ -286,6 +358,12 @@ fn walk_files(root: &Path, policy: &Policy) -> Walk {
         stack.extend(dirs.into_iter().rev());
     }
     walk
+}
+
+fn include_ignored(args: &Value) -> bool {
+    args.get("include_ignored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Checks the search root: it must exist, be readable under the policy.
@@ -327,7 +405,7 @@ fn run_glob(args: &Value, policy: &Policy) -> ToolResult {
         Ok(re) => re,
         Err(message) => return fail(format!("glob failed: {message}")),
     };
-    let walk = walk_files(&root, policy);
+    let walk = walk_files(&root, policy, include_ignored(args));
     let mut matches: Vec<String> = walk
         .files
         .iter()
@@ -340,6 +418,9 @@ fn run_glob(args: &Value, policy: &Policy) -> ToolResult {
     let mut out = matches.join("\n");
     if total == 0 {
         out = "no files matched".to_string();
+        if walk.ignored {
+            out.push_str(IGNORED_NOTE);
+        }
     }
     if total > MAX_ENTRIES {
         let _ = write!(
@@ -382,17 +463,18 @@ fn run_grep(args: &Value, policy: &Policy) -> ToolResult {
     };
 
     // A file root is searched alone; a directory root is walked.
-    let (files, capped) = if root.is_file() {
+    let (files, capped, ignored) = if root.is_file() {
         (
             vec![Found {
                 rel: PathBuf::new(),
                 full: root.clone(),
             }],
             false,
+            false,
         )
     } else {
-        let walk = walk_files(&root, policy);
-        (walk.files, walk.capped)
+        let walk = walk_files(&root, policy, include_ignored(args));
+        (walk.files, walk.capped, walk.ignored)
     };
 
     let mut lines: Vec<String> = Vec::new();
@@ -421,7 +503,8 @@ fn run_grep(args: &Value, policy: &Policy) -> ToolResult {
         }
     }
     let mut out = if total == 0 {
-        "no matches".to_string()
+        let note = if ignored { IGNORED_NOTE } else { "" };
+        format!("no matches{note}")
     } else {
         lines.join("\n")
     };
@@ -534,6 +617,73 @@ mod tests {
 
     fn root(dir: &Path) -> String {
         dir.canonicalize().unwrap().display().to_string()
+    }
+
+    /// `tree` as a repository with ignore files at three levels.
+    fn ignoring_tree() -> tempfile::TempDir {
+        let dir = tree();
+        let p = dir.path();
+        for (name, text) in [
+            (".gitignore", "node_modules/\n*.log\n"),
+            (".git/info/exclude", "private.txt\n"),
+            ("src/.gitignore", "!keep.log\ngenerated.rs\n"),
+            ("node_modules/x/index.js", "needle\n"),
+            ("private.txt", "needle\n"),
+            ("a.log", "needle\n"),
+            ("src/a.log", "needle\n"),
+            ("src/keep.log", "needle\n"),
+            ("src/deep/generated.rs", "needle\n"),
+        ] {
+            fs::create_dir_all(p.join(name).parent().unwrap()).unwrap();
+            fs::write(p.join(name), text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn searches_skip_what_git_ignores() {
+        let dir = ignoring_tree();
+        let policy = policy(dir.path());
+        let ignored = ["node_modules", "private.txt", "a.log", "generated.rs"];
+        for path in ["", "/src"] {
+            let path = format!("{}{path}", root(dir.path()));
+            let glob = run_glob(&json!({"pattern": "*", "path": path}), &policy);
+            let grep = run_grep(&json!({"pattern": "needle", "path": path}), &policy);
+            for text in [&glob.content, &grep.content] {
+                assert!(text.contains("keep.log"), "{text}");
+                assert!(text.contains("lib.rs"), "{text}");
+                for name in ignored {
+                    assert!(!text.contains(name), "{name}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_files_can_be_asked_for() {
+        let dir = ignoring_tree();
+        let policy = policy(dir.path());
+        let top = root(dir.path());
+        let all = json!({"pattern": "*", "path": top, "include_ignored": true});
+        let all = run_glob(&all, &policy).content;
+        assert!(all.contains("node_modules/x/index.js") && all.contains("a.log"));
+        assert!(!all.contains("key.txt"), "still read-denied: {all}");
+        // Naming an ignored directory is asking for it.
+        let inside = json!({"pattern": "*.js", "path": format!("{top}/node_modules")});
+        assert!(run_glob(&inside, &policy).content.contains("index.js"));
+        // Nothing found: say that something was skipped.
+        let none = run_glob(&json!({"pattern": "*.js", "path": top}), &policy).content;
+        assert!(none.contains("include_ignored"), "{none}");
+    }
+
+    #[test]
+    fn ignore_files_mean_nothing_outside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.path().join("a.log"), "").unwrap();
+        let args = json!({"pattern": "*", "path": root(dir.path())});
+        let text = run_glob(&args, &policy(dir.path())).content;
+        assert!(text.contains("a.log"), "{text}");
     }
 
     #[test]
