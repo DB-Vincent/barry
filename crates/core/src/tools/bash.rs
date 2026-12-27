@@ -350,6 +350,12 @@ where
     }
 }
 
+/// How long the pipes may stay open after the shell exited.
+const BACKGROUND_GRACE: Duration = Duration::from_millis(300);
+
+const BACKGROUND_NOTE: &str = "\n[a process it started is still running in the background; what it \
+    prints from now on is not captured, so redirect it to a file to read it]";
+
 /// Run a command and record how long it took.
 async fn run_bash_command(
     cmd: tokio::process::Command,
@@ -392,20 +398,39 @@ async fn run_bash_command_inner(
     let mut out_capture = StreamCapture::new(STREAM_LIMIT);
     let mut err_capture = StreamCapture::new(STREAM_LIMIT);
 
-    // Both pipes must be read concurrently: a command that fills the pipe it
-    // is not being read from would block until the timeout.
+    // Whether something the command started still runs after it finished.
+    let mut background = false;
+
     let wait = async {
-        let (out_result, err_result) = tokio::join!(
-            drain_bounded(&mut stdout, &mut out_capture, child_id),
-            drain_bounded(&mut stderr, &mut err_capture, child_id),
-        );
-        let status = child.wait().await?;
-        out_result?;
-        err_result?;
+        // Both pipes must be read concurrently: a command that fills the pipe
+        // it is not being read from would block until the timeout.
+        let drain = async {
+            tokio::try_join!(
+                drain_bounded(&mut stdout, &mut out_capture, child_id),
+                drain_bounded(&mut stderr, &mut err_capture, child_id),
+            )
+        };
+        tokio::pin!(drain);
+        let status = tokio::select! {
+            drained = &mut drain => {
+                drained?;
+                return child.wait().await;
+            }
+            status = child.wait() => status?,
+        };
+        // The shell is done. What it printed is already in the pipes, so they
+        // close at once unless a background process holds them open. Waiting
+        // for that one would block until the timeout.
+        match tokio::time::timeout(BACKGROUND_GRACE, &mut drain).await {
+            Ok(drained) => {
+                drained?;
+            }
+            Err(_) => background = true,
+        }
         Ok::<_, std::io::Error>(status)
     };
 
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         () = cancel.cancelled() => {
             kill_process_group(child_id);
@@ -431,8 +456,11 @@ async fn run_bash_command_inner(
                         }
                     }
 
-                    let content =
+                    let mut content =
                         format!("exit_code: {exit_code}\nstdout: {stdout_text}\nstderr: {stderr_text}");
+                    if background {
+                        content.push_str(BACKGROUND_NOTE);
+                    }
                     Ok(ToolResult::new(
                         exit_code == 0,
                         content,
@@ -457,7 +485,40 @@ async fn run_bash_command_inner(
                 }
             }
         }
+    };
+    if background {
+        let guard = KillOnDrop(Some(child_id));
+        tokio::spawn(follow_background(stdout, stderr, guard));
     }
+    result
+}
+
+/// Kills a process group when the runtime drops the task that follows it, as
+/// barry exits. Made before that task starts, which may be never.
+struct KillOnDrop(Option<u32>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            kill_process_group(group);
+        }
+    }
+}
+
+/// Read and drop what background processes print: with the pipes closed, their
+/// next write would kill them. They end with barry at the latest.
+async fn follow_background(
+    mut stdout: tokio::process::ChildStdout,
+    mut stderr: tokio::process::ChildStderr,
+    mut guard: KillOnDrop,
+) {
+    let (mut out_sink, mut err_sink) = (tokio::io::sink(), tokio::io::sink());
+    let _ = tokio::join!(
+        tokio::io::copy(&mut stdout, &mut out_sink),
+        tokio::io::copy(&mut stderr, &mut err_sink),
+    );
+    // They finished by themselves, and the id may belong to others by now.
+    guard.0 = None;
 }
 
 /// Build the sandbox spec from the current policy. Rebuilt after a grant so
