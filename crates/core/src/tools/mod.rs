@@ -97,6 +97,8 @@ pub(crate) struct ToolContext<'a> {
     pub grants: &'a mut SessionGrants,
     /// `sandbox.unsandboxed = true`: run bash without the OS sandbox.
     pub unsandboxed: bool,
+    /// Variables with barry's own API keys, kept from unsandboxed commands.
+    pub key_env: &'a [String],
     pub approver: &'a Arc<dyn Approver>,
     pub cancel: &'a CancellationToken,
     /// The agent's working directory, not the process's (#28).
@@ -116,6 +118,8 @@ pub(crate) struct ToolCtx<'a> {
     pub(crate) reads: &'a mut ReadState,
     /// `sandbox.unsandboxed = true`: run bash without the OS sandbox.
     pub(crate) unsandboxed: bool,
+    /// Variables with barry's own API keys, kept from unsandboxed commands.
+    pub(crate) key_env: &'a [String],
     pub(crate) approver: &'a Arc<dyn Approver>,
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) log: Option<&'a mut SessionLog>,
@@ -294,6 +298,7 @@ pub(crate) async fn execute_tool(
         grants: &mut *tcx.grants,
         reads: &mut *tcx.reads,
         unsandboxed: tcx.unsandboxed,
+        key_env: tcx.key_env,
         approver: tcx.approver,
         cancel: tcx.cancel,
         log,

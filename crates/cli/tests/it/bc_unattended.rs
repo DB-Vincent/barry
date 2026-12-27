@@ -303,3 +303,22 @@ async fn a_provider_switch_that_fails_changes_nothing() {
     assert!(text.contains("provider: openai"), "{text}");
     assert!(!text.contains("provider: anthropic"), "{text}");
 }
+
+/// Given commands run without the OS sandbox, when one looks for barry's API
+/// key, then it is in neither its own environment nor barry's, while other
+/// variables are still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_cannot_read_the_api_key() {
+    let config = format!(
+        "default_model = 'm'\n{UNATTENDED}[models.m]\nid = 'm'\napi_key_env = 'PLATFORM_KEY'\n"
+    );
+    let look = "env; tr '\\0' '\\n' < /proc/$PPID/environ; ps eww $PPID; true";
+    let r = run(&config, &[], vec![bash(look), done()]).await;
+
+    assert_eq!(r.out.status.code(), Some(0), "{:?}", r.out);
+    let auth = r.llm.last_auth_header();
+    assert_eq!(auth.as_deref(), Some("Bearer run-secret-1"));
+    let seen = r.llm.requests()[1]["messages"].to_string();
+    assert!(seen.contains("BARRY_BASE_URL"), "{seen}");
+    assert!(!seen.contains("run-secret-1"), "{seen}");
+}

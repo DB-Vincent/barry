@@ -381,6 +381,11 @@ async fn main() -> ExitCode {
         return ExitCode::from(command.run().await);
     }
 
+    // From here on barry may run commands for a model.
+    if let Err(err) = barry_core::protect_process() {
+        eprintln!("warning: commands may be able to read barry's environment: {err}");
+    }
+
     // Native Barry modes load config; on error, exit 2 with a clean message.
     let mut cfg = match Config::load() {
         Ok(Some(cfg)) => cfg,
