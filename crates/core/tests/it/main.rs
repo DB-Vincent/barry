@@ -20,6 +20,7 @@ mod bc_2_9_cancel_bash;
 mod bc_2_agent_tool_stub;
 mod bc_2_bash_flag;
 mod bc_2_bounded_output;
+mod bc_2_command_output;
 mod bc_2_edit_improvements;
 mod bc_2_search_tools;
 mod bc_2_tool_result_shape;
