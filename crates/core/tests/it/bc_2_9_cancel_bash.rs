@@ -126,6 +126,7 @@ async fn bc_2_9_cancel_during_bash_kills_it() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(LocalApprover),

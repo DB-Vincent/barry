@@ -127,6 +127,7 @@ async fn search_tools_respect_read_deny() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         Arc::new(ScriptedApprover::none()),

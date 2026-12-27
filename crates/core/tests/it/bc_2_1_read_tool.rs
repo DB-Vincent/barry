@@ -125,6 +125,7 @@ async fn bc_2_1_read_tool_returns_numbered_contents() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,

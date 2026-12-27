@@ -22,3 +22,4 @@ mod bc_codex_provider;
 mod bc_exit_codes;
 mod bc_openai_api_key;
 mod bc_subscription;
+mod bc_unattended;

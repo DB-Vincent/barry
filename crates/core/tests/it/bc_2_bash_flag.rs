@@ -214,6 +214,7 @@ fn config(unsandboxed: bool) -> Config {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     }
 }
 

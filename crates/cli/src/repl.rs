@@ -156,8 +156,10 @@ pub(crate) async fn run(
     resume: Option<String>,
 ) -> ExitCode {
     let mut model = model.unwrap_or_else(|| cfg.default_model.clone());
+    let profile = cfg.model(&model);
     // The audit log records the model actually used, including --model.
-    cfg.default_model = model.clone();
+    cfg.default_model = profile.id.clone();
+    cfg.context_window = profile.context_window;
 
     let mut provider_config = match parse_provider_config() {
         Ok(url) => url,
@@ -187,7 +189,15 @@ pub(crate) async fn run(
 
     let input = Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin())));
     let approver = Arc::new(ReplApprover::new(input.clone()));
-    let provider = build_provider(model.clone(), &provider_config);
+    let provider = match build_provider(&profile, &provider_config) {
+        Ok(provider) => provider,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    // For `/model`; the agent takes the config itself.
+    let models = cfg.clone();
 
     let mut agent = match resume {
         Some(spec) => {
@@ -280,7 +290,15 @@ pub(crate) async fn run(
         }
 
         if let Some(command) = input.strip_prefix('/') {
-            if !handle_command(command, &mut model, &mut agent, &mut provider_config).await {
+            if !handle_command(
+                command,
+                &mut model,
+                &mut agent,
+                &mut provider_config,
+                &models,
+            )
+            .await
+            {
                 break;
             }
             continue;
@@ -336,7 +354,11 @@ async fn handle_command(
     model: &mut String,
     agent: &mut Agent,
     provider_config: &mut ProviderConfig,
+    models: &Config,
 ) -> bool {
+    // Put back when a switch fails: the agent still has the old provider.
+    let previous = provider_config.clone();
+    let previous_model = model.clone();
     if command == "auth" || command.starts_with("auth ") {
         match crate::auth::Command::parse_repl(command.strip_prefix("auth").unwrap_or_default()) {
             Some(command) => {
@@ -346,15 +368,22 @@ async fn handle_command(
                 } else if let Some(profile) = command.anthropic_login_profile() {
                     // Signing in selects the provider that was just signed in to.
                     provider_config.use_anthropic(Some(profile));
-                    agent.set_provider(build_provider(model.clone(), provider_config));
-                    println!("provider: anthropic (model: {model})");
+                    if switch(model, agent, provider_config, models) {
+                        println!("provider: anthropic (model: {model})");
+                    } else {
+                        *provider_config = previous;
+                    }
                 } else if command.is_codex_login() {
                     provider_config.use_codex();
                     *model = barry_llm::codex::DEFAULT_MODEL.to_string();
-                    agent.set_provider(build_provider(model.clone(), provider_config));
-                    println!(
-                        "provider: codex; Codex runs its own tools, Barry's sandbox and policy do not apply to its turns"
-                    );
+                    if switch(model, agent, provider_config, models) {
+                        println!(
+                            "provider: codex; Codex runs its own tools, Barry's sandbox and policy do not apply to its turns"
+                        );
+                    } else {
+                        *provider_config = previous;
+                        *model = previous_model;
+                    }
                 }
             }
             None => println!("{}", crate::auth::REPL_USAGE),
@@ -400,7 +429,11 @@ async fn handle_command(
                         return true;
                     }
                 }
-                agent.set_provider(build_provider(model.clone(), provider_config));
+                if !switch(model, agent, provider_config, models) {
+                    *provider_config = previous;
+                    *model = previous_model;
+                    return true;
+                }
                 println!(
                     "provider: {} (model: {model}); use /model to change the model",
                     provider_config.name()
@@ -409,9 +442,8 @@ async fn handle_command(
                 let name = name.trim();
                 if name.is_empty() {
                     println!("usage: /model <name>");
-                } else {
+                } else if switch(name, agent, provider_config, models) {
                     *model = name.to_string();
-                    agent.set_provider(build_provider(name.to_string(), provider_config));
                     println!("model: {name}");
                 }
             } else {
@@ -420,4 +452,25 @@ async fn handle_command(
         }
     }
     true
+}
+
+/// Point the agent at `name` on the selected provider. Reports a profile that
+/// does not fit that provider and returns false, leaving the agent as it was.
+fn switch(
+    name: &str,
+    agent: &mut Agent,
+    provider_config: &ProviderConfig,
+    models: &Config,
+) -> bool {
+    let profile = models.model(name);
+    match build_provider(&profile, provider_config) {
+        Ok(provider) => {
+            agent.set_provider(provider, profile.context_window);
+            true
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            false
+        }
+    }
 }

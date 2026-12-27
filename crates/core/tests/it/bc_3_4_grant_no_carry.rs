@@ -114,6 +114,7 @@ async fn bc_3_4_grant_does_not_carry_to_new_session() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider1.clone(),
         approver1,
@@ -163,6 +164,7 @@ async fn bc_3_4_grant_does_not_carry_to_new_session() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider2.clone(),
         approver2,

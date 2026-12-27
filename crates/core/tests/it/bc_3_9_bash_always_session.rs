@@ -114,6 +114,7 @@ async fn bc_3_9_bash_always_this_session_persists_in_session() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         approver.clone(),
@@ -193,6 +194,7 @@ async fn bc_3_9_bash_always_this_session_persists_in_session() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider2.clone(),
         approver2,

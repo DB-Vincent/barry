@@ -13,12 +13,12 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use barry_core::approval_file::PolicyFileApprover;
-use barry_core::config::Config;
+use barry_core::config::{Config, HeadlessApprovals, ModelConfig};
 use barry_core::session::{self, SessionLog};
 use barry_core::{Agent, Approver, BoxFuture, RunStats};
 use barry_llm::{AnthropicProvider, CodexProvider, Compat, OpenAiProvider, Provider, TokenSource};
 use barry_policy::Policy;
-use barry_protocol::{ApprovalChoice, ApprovalRequest, Event, RunSummary, StopReason};
+use barry_protocol::{ApprovalChoice, ApprovalRequest, DecidedBy, Event, RunSummary, StopReason};
 
 /// Default endpoint until PLAN 6.8 (named model profiles) lands in M6.
 const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
@@ -131,28 +131,55 @@ fn openai_key_env(base_url: &Url) -> Option<String> {
 }
 
 /// Build the provider used by both headless mode and the REPL.
-pub(crate) fn build_provider(model: String, config: &ProviderConfig) -> Arc<dyn Provider> {
-    match &config.backend {
-        Backend::OpenAi => Arc::new(OpenAiProvider::new(
-            model,
-            config.base_url.clone(),
-            openai_key_env(&config.base_url),
-            8192,
-            Compat {
-                reasoning_field: Some("reasoning_content".into()),
-                ..Compat::default()
-            },
-        )),
-        Backend::Codex => Arc::new(CodexProvider::new(model)),
+///
+/// A profile's own server and key belong to an OpenAI-compatible server. With
+/// another provider they are an error, so credentials never go to a host they
+/// were not meant for.
+pub(crate) fn build_provider(
+    model: &ModelConfig,
+    config: &ProviderConfig,
+) -> Result<Arc<dyn Provider>, String> {
+    if config.backend != Backend::OpenAi
+        && (model.base_url.is_some() || model.api_key_env.is_some())
+    {
+        return Err(format!(
+            "config error: model {:?} sets base_url or api_key_env, which the {} provider does not use",
+            model.id,
+            config.name()
+        ));
+    }
+    Ok(match &config.backend {
+        Backend::OpenAi => {
+            let base_url = match &model.base_url {
+                Some(raw) => Url::parse(raw)
+                    .map_err(|err| format!("config error: invalid base_url {raw:?}: {err}"))?,
+                None => config.base_url.clone(),
+            };
+            let key_env = model
+                .api_key_env
+                .clone()
+                .or_else(|| openai_key_env(&base_url));
+            Arc::new(OpenAiProvider::new(
+                model.id.clone(),
+                base_url,
+                key_env,
+                model.max_output_tokens,
+                Compat {
+                    reasoning_field: Some("reasoning_content".into()),
+                    ..Compat::default()
+                },
+            ))
+        }
+        Backend::Codex => Arc::new(CodexProvider::new(model.id.clone())),
         Backend::Anthropic { profile } => Arc::new(AnthropicProvider::new(
-            model,
+            model.id.clone(),
             config.base_url.clone(),
-            8192,
+            model.max_output_tokens,
             TokenSource::AntCli {
                 profile: profile.clone(),
             },
         )),
-    }
+    })
 }
 
 #[derive(Parser, Debug)]
@@ -256,6 +283,38 @@ struct HeadlessApprover;
 impl Approver for HeadlessApprover {
     fn decide(&self, _req: &ApprovalRequest) -> BoxFuture<'_, ApprovalChoice> {
         Box::pin(async { ApprovalChoice::Deny })
+    }
+}
+
+/// `approvals.headless = "allow"`: approves what would otherwise need a person.
+/// Meant for a run inside a sandbox of its own. What a rule denies never gets
+/// here, and the OS sandbox, where it is on, is not widened.
+struct AllowApprover;
+
+impl AllowApprover {
+    fn decide_now(req: &ApprovalRequest) -> (ApprovalChoice, DecidedBy) {
+        if req.tool == "bash" && req.grant_path.is_some() {
+            return (ApprovalChoice::Deny, DecidedBy::Default);
+        }
+        (
+            ApprovalChoice::Once,
+            DecidedBy::Rule("approvals.headless".to_string()),
+        )
+    }
+}
+
+impl Approver for AllowApprover {
+    fn decide(&self, req: &ApprovalRequest) -> BoxFuture<'_, ApprovalChoice> {
+        let choice = Self::decide_now(req).0;
+        Box::pin(async move { choice })
+    }
+
+    fn decide_attributed(
+        &self,
+        req: &ApprovalRequest,
+    ) -> BoxFuture<'_, (ApprovalChoice, DecidedBy)> {
+        let decision = Self::decide_now(req);
+        Box::pin(async move { decision })
     }
 }
 
@@ -474,10 +533,36 @@ fn show_config(cfg: &Config) -> ExitCode {
     println!("default_model: {}", cfg.default_model);
     println!("max_turns: {}", cfg.max_turns);
     println!("context_window: {}", cfg.context_window);
+    println!(
+        "system_prompt: {}",
+        if cfg.system_prompt.is_some() {
+            "from the config file"
+        } else {
+            "built-in"
+        }
+    );
+    println!(
+        "approvals.headless: {}",
+        if cfg.headless == HeadlessApprovals::Allow {
+            "allow"
+        } else {
+            "deny"
+        }
+    );
     println!("sandbox.network: {}", cfg.sandbox_network);
     println!("redaction.tool_output: {}", cfg.redact_tool_output);
     println!("fs.read_deny: {}", list_or_none(&cfg.fs_read_deny));
     println!("fs.protected: {}", list_or_none(&cfg.fs_protected));
+
+    for (name, model) in &cfg.models {
+        println!(
+            "model: {name} -> {} (key from {}, context_window {}, max_output_tokens {})",
+            model.id,
+            model.api_key_env.as_deref().unwrap_or("none"),
+            model.context_window,
+            model.max_output_tokens
+        );
+    }
 
     if cfg.rules.is_empty() {
         println!("rules: none");
@@ -533,9 +618,10 @@ async fn run_headless(
     resume: Option<String>,
     approval_file: Option<PathBuf>,
 ) -> ExitCode {
-    // Without an approval file every request is denied. With one, only the
-    // listed actions are approved and the rest are still denied.
+    // Without an approval file every request is denied, unless the config says
+    // otherwise. With one, only the listed actions are approved.
     let approver: Arc<dyn Approver> = match approval_file {
+        None if cfg.headless == HeadlessApprovals::Allow => Arc::new(AllowApprover),
         None => Arc::new(HeadlessApprover),
         Some(path) => {
             let cwd = std::env::current_dir().unwrap_or_default();
@@ -548,9 +634,10 @@ async fn run_headless(
             }
         }
     };
-    let model = model.unwrap_or_else(|| cfg.default_model.clone());
+    let model = cfg.model(model.as_deref().unwrap_or(&cfg.default_model));
     // The audit log records the model actually used, including --model.
-    cfg.default_model = model.clone();
+    cfg.default_model = model.id.clone();
+    cfg.context_window = model.context_window;
 
     // Temporary provider wiring until PLAN 6.8 model profiles (M6): the base
     // URL comes from the environment, with a local-server default.
@@ -562,7 +649,13 @@ async fn run_headless(
         }
     };
 
-    let provider = build_provider(model, &provider_config);
+    let provider = match build_provider(&model, &provider_config) {
+        Ok(provider) => provider,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(exit::CONFIG);
+        }
+    };
 
     // Build the sandbox policy from config. Headless mode never trusts
     // project config, so only defaults + config file values apply.
@@ -632,6 +725,11 @@ async fn run_headless(
     while let Some(event) = rx.next().await {
         if matches!(&event, Event::Notice(msg) if msg == "turn limit reached") {
             turn_limited = true;
+        }
+
+        if !json && let Event::Notice(text) = &event {
+            // Why a run stopped early; stdout holds only the answer.
+            eprintln!("{text}");
         }
 
         if json {

@@ -97,6 +97,7 @@ async fn bc_6_6_compaction_writes_a_compaction_log_entry() {
         rules: vec![],
         hooks: vec![],
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     };
 
     let dir = tempfile::tempdir().expect("tempdir");

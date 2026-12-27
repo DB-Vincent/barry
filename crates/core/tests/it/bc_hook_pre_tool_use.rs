@@ -92,6 +92,7 @@ fn config_with_hooks(hooks: Vec<HookConfig>) -> Config {
         rules: vec![],
         hooks,
         budgets: barry_core::budget::Budgets::default(),
+        ..Config::default()
     }
 }
 

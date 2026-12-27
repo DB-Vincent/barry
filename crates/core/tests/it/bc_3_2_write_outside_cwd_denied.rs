@@ -114,6 +114,7 @@ async fn bc_3_2_write_outside_cwd_denied_by_user() {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..Config::default()
         },
         provider.clone(),
         approver_clone,

@@ -93,6 +93,7 @@ fn agent(provider: Arc<ToolProvider>, budgets: Budgets) -> Agent {
             rules: vec![],
             hooks: vec![],
             budgets,
+            ..Config::default()
         },
         provider,
         Arc::new(AllowAll),

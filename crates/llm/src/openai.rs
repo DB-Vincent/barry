@@ -117,10 +117,12 @@ async fn run_stream(
     let mut request = provider.client.post(url).json(&body);
 
     // Read the key at request time; never store it in the provider.
-    if let Some(env_name) = &provider.api_key_env
-        && let Ok(key) = std::env::var(env_name)
-        && !key.is_empty()
-    {
+    let key = provider
+        .api_key_env
+        .as_ref()
+        .and_then(|name| std::env::var(name).ok())
+        .filter(|key| !key.is_empty());
+    if let Some(key) = &key {
         request = request.bearer_auth(key);
     }
 
@@ -130,6 +132,7 @@ async fn run_stream(
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         tx.send(Err(LlmError::Auth {
             provider: "openai".to_string(),
+            message: error_message(response, key.as_deref()).await,
         }))
         .await
         .map_err(|_| LlmError::Cancelled)?;
@@ -140,6 +143,7 @@ async fn run_stream(
         // Never include the response body: it may echo the key.
         tx.send(Err(LlmError::UnexpectedStatus {
             status: status.as_u16(),
+            message: error_message(response, key.as_deref()).await,
         }))
         .await
         .map_err(|_| LlmError::Cancelled)?;
@@ -189,6 +193,40 @@ async fn run_stream(
             }
         }
     }
+}
+
+/// What the server says went wrong, from `{"error": {"message": ...}}`. It is
+/// shown to a person, so it is one line, bounded and never holds the key.
+async fn error_message(response: reqwest::Response, key: Option<&str>) -> Option<String> {
+    const MAX_BODY: usize = 64 * 1024;
+    const MAX_CHARS: usize = 500;
+
+    let read = async {
+        let mut body = Vec::new();
+        let mut chunks = response.bytes_stream();
+        while let Some(Ok(chunk)) = chunks.next().await {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_BODY {
+                return None;
+            }
+        }
+        Some(body)
+    };
+    let body = tokio::time::timeout(CONNECT_TIMEOUT, read).await.ok()??;
+    let body: Value = serde_json::from_slice(&body).ok()?;
+    let mut message = body["error"]["message"].as_str()?.to_string();
+    if let Some(key) = key {
+        message = message.replace(key, "[key]");
+    }
+    let message: String = message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CHARS)
+        .collect();
+    (!message.is_empty()).then_some(message)
 }
 
 /// Feed parsed blocks into the state. Returns `true` once `[DONE]` is seen.

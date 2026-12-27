@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{BudgetTracker, Exceeded};
 use crate::config::Config;
 use crate::hooks::Hook;
-use crate::prompt::{PromptContext, system_prompt};
+use crate::prompt::{PromptContext, custom_prompt, system_prompt};
 use crate::redact::Redactor;
 use crate::session::{self, EntryKind, SessionLog, decided_by_label, decision_label};
 use crate::tools::{ReadState, ToolContext, ToolResult, execute_tool, tool_specs};
@@ -174,13 +174,17 @@ impl Agent {
         let project_skills = git_root.join(".barry/skills");
         let skills_section = crate::context::skills_section(&global_skills, &project_skills);
 
-        let system_prompt = system_prompt(&PromptContext {
+        let facts = PromptContext {
             cwd: &cwd,
             os: std::env::consts::OS,
             date: &date,
             agents_md_section: &agents_md_section,
             skills_section: &skills_section,
-        });
+        };
+        let system_prompt = match &cfg.system_prompt {
+            Some(own) => custom_prompt(own, &facts),
+            None => system_prompt(&facts),
+        };
 
         cfg.budgets.validate().map_err(CoreError::Config)?;
         let budget = BudgetTracker::new(cfg.budgets.clone());
@@ -347,7 +351,8 @@ impl Agent {
 
     /// Compaction threshold: context window minus a safety reserve.
     fn compaction_threshold(&self) -> u64 {
-        self.context_window.saturating_sub(16_384)
+        self.context_window
+            .saturating_sub(crate::config::CONTEXT_RESERVE)
     }
 
     /// Replace the content of older Tool messages with a clearance marker,
@@ -872,8 +877,9 @@ impl Agent {
 
     /// Replace the provider after `/model` changes the model id. History and
     /// the system prompt stay as they are.
-    pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+    pub fn set_provider(&mut self, provider: Arc<dyn Provider>, context_window: u64) {
         self.provider = provider;
+        self.context_window = context_window;
     }
 }
 

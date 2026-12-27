@@ -180,6 +180,7 @@ async fn run_stream(
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         tx.send(Err(LlmError::Auth {
             provider: "anthropic".to_string(),
+            message: None,
         }))
         .await
         .map_err(|_| LlmError::Cancelled)?;
@@ -189,6 +190,7 @@ async fn run_stream(
         // Never include the response body.
         tx.send(Err(LlmError::UnexpectedStatus {
             status: status.as_u16(),
+            message: None,
         }))
         .await
         .map_err(|_| LlmError::Cancelled)?;

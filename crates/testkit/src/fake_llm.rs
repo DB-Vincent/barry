@@ -18,6 +18,8 @@ pub enum Reply {
     Tool { name: String, arguments: Value },
     /// Return an HTTP status code (e.g. 429 for retry testing).
     HttpStatus { status: u16 },
+    /// Return a failure that explains itself the way `OpenAI` servers do.
+    Error { status: u16, message: String },
     /// Return raw SSE text as-is.
     RawSse { sse: String },
 }
@@ -69,6 +71,8 @@ impl FakeLlm {
 
                 match reply {
                     Reply::HttpStatus { status } => ResponseTemplate::new(status),
+                    Reply::Error { status, message } => ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({ "error": { "message": message } })),
                     Reply::RawSse { sse } => ResponseTemplate::new(200)
                         .insert_header("content-type", "text/event-stream")
                         .set_body_raw(sse.into_bytes(), "text/event-stream"),

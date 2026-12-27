@@ -114,6 +114,7 @@ async fn run_tool(tool: &str, arguments: serde_json::Value) -> Run {
             rules: vec![],
             hooks: vec![],
             budgets: barry_core::budget::Budgets::default(),
+            ..barry_core::config::Config::default()
         },
         provider.clone(),
         approver,
