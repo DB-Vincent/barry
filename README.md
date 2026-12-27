@@ -374,7 +374,8 @@ Implemented so far:
 - `barry --version` — prints `barry <semver>` and exits 0
 - `barry rules check "<command>"` — prints the policy decision and the deciding rule id
 - `barry config show` — prints the effective config (path defaults, network, redaction, rules, hooks) and the file it came from
-- Streaming OpenAI-compatible client and the agent loop with `read`, `write`, `edit` and `bash` (sub-agents, and their tool, arrive in M8)
+- Streaming OpenAI-compatible client and the agent loop with `read`, `write`, `edit` and `bash`
+- Sub-agents: the `agent` tool hands a task to an agent with its own context and returns only its answer. It shares the policy, approvals, budget and session log, has at most 20 turns, and gets `write` and `edit` only with `allow_writes`. Without them it can still change files through `bash`, within the same policy
 - Interactive REPL with streaming output, tool lines, stdin approvals, `/exit`, `/grants`, `/model` and Ctrl-C cancellation (`/compact` is a stub until M6)
 - Headless `-p` mode with `--json`, wrapped tool results and the PLAN 5.2 system prompt
 - Policy approvals with session grants, and the Linux/macOS OS sandbox
@@ -383,7 +384,7 @@ Implemented so far:
 
 Not implemented yet:
 
-- Context compaction, AGENTS.md/skills, hooks, project trust and sub-agents
+- Context compaction, AGENTS.md/skills, hooks and project trust
 - Model profiles and the rest of the config schema: only `sandbox.network`, `fs.read_deny`, `fs.protected` and `redaction.tool_output` are read today
 - Globs in `fs.read_deny`: entries are paths, matched by prefix, so a `.env*` pattern does not match anything; `.env` is covered by `fs.protected` instead
 

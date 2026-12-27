@@ -167,7 +167,9 @@ async fn bc_2_11_tool_list_is_exact_and_prompt_matches_snapshot() {
         .collect();
     assert_eq!(
         names,
-        ["read", "glob", "grep", "ls", "write", "edit", "bash"]
+        [
+            "read", "glob", "grep", "ls", "write", "edit", "bash", "agent"
+        ]
     );
 
     let system_of = |index: usize| -> String {

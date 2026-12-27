@@ -183,6 +183,15 @@ impl SessionLog {
             })?;
             next_seq = entry.seq + 1;
             prev = sha256_hex(last.as_bytes());
+        }
+        // The first entry is the main agent's. The last one may be from a
+        // sub-agent, when barry stopped while it was running.
+        if let Some(first) = content.split('\n').find(|line| !line.is_empty()) {
+            let entry: Entry =
+                serde_json::from_str(first).map_err(|source| SessionError::Json {
+                    context: "first line".into(),
+                    source,
+                })?;
             agent_id = entry.agent_id;
         }
 
@@ -195,6 +204,11 @@ impl SessionLog {
             prev,
             redactor: Redactor::from_env(),
         })
+    }
+
+    /// Write the next entries for another agent. Returns the previous id.
+    pub(crate) fn set_agent_id(&mut self, agent_id: &str) -> String {
+        std::mem::replace(&mut self.agent_id, agent_id.to_string())
     }
 
     /// The file this log writes to.
@@ -313,6 +327,7 @@ pub(crate) fn replay_history(path: &Path) -> Result<Vec<Message>, SessionError> 
     })?;
 
     let mut messages: Vec<Message> = Vec::new();
+    let mut main_agent = None;
 
     for (index, line) in content
         .split('\n')
@@ -323,6 +338,10 @@ pub(crate) fn replay_history(path: &Path) -> Result<Vec<Message>, SessionError> 
             context: format!("line {}", index + 1),
             source,
         })?;
+        // The main agent only ever saw a sub-agent's final answer.
+        if *main_agent.get_or_insert_with(|| entry.agent_id.clone()) != entry.agent_id {
+            continue;
+        }
         match entry.kind {
             EntryKind::Message { message } => {
                 if !matches!(message, Message::System { .. }) {
