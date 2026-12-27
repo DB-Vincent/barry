@@ -5,7 +5,7 @@
 //! here in [`execute_tool`]; each tool owns its policy check, because the
 //! checks differ per tool (read-deny, write approval, bash allowlist).
 
-mod agent;
+pub(crate) mod agent;
 mod bash;
 mod edit;
 mod read;
@@ -42,7 +42,7 @@ pub(crate) struct ToolResult {
 }
 
 impl ToolResult {
-    fn new(ok: bool, content: String, display: String) -> Self {
+    pub(crate) fn new(ok: bool, content: String, display: String) -> Self {
         Self {
             ok,
             content,
@@ -102,6 +102,8 @@ pub(crate) struct ToolContext<'a> {
     /// The agent's working directory, not the process's (#28).
     pub cwd: &'a Path,
     pub hooks: &'a [Hook],
+    /// The tools this agent has; a call to another one is refused.
+    pub tools: ToolSet,
     /// Which files the model has seen, for the `edit` stale check.
     pub reads: &'a mut ReadState,
 }
@@ -278,16 +280,43 @@ fn registry() -> &'static [Box<dyn Tool>] {
     })
 }
 
-pub(crate) fn tool_specs() -> Vec<ToolSpec> {
-    registry().iter().map(|tool| tool.spec()).collect()
+/// The tools an agent has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSet {
+    /// The main agent: everything, and sub-agents.
+    Main,
+    /// A sub-agent. Never `agent`, so sub-agents cannot start their own.
+    SubAgent { allow_writes: bool },
 }
 
-pub(crate) async fn execute_tool(
-    call: &ToolCall,
-    tcx: &mut ToolContext<'_>,
-    log: Option<&mut SessionLog>,
-) -> Result<ToolResult, CoreError> {
-    let mut ctx = ToolCtx {
+impl ToolSet {
+    fn has(self, name: &str) -> bool {
+        match self {
+            Self::Main => true,
+            Self::SubAgent { allow_writes } => match name {
+                agent::NAME => false,
+                "write" | "edit" => allow_writes,
+                _ => true,
+            },
+        }
+    }
+}
+
+pub(crate) fn tool_specs(tools: ToolSet) -> Vec<ToolSpec> {
+    registry()
+        .iter()
+        .map(|tool| tool.spec())
+        .chain([agent::spec()])
+        .filter(|spec| tools.has(&spec.name))
+        .collect()
+}
+
+fn tool_ctx<'a>(
+    call: &'a ToolCall,
+    tcx: &'a mut ToolContext<'_>,
+    log: Option<&'a mut SessionLog>,
+) -> ToolCtx<'a> {
+    ToolCtx {
         call,
         arguments: call.arguments.clone(),
         policy: tcx.policy,
@@ -297,18 +326,41 @@ pub(crate) async fn execute_tool(
         approver: tcx.approver,
         cancel: tcx.cancel,
         log,
-    };
-    if let Some(result) = run_pre_tool_use_hooks(&mut ctx, tcx.hooks, tcx.cwd).await? {
+    }
+}
+
+/// Run the hooks for an `agent` call and record that it is allowed. Returns
+/// the arguments to use, which a hook may have changed, or the result when a
+/// hook ended the call. Starting a sub-agent needs no approval: everything it
+/// does passes the same policy.
+pub(crate) async fn admit_sub_agent(
+    call: &ToolCall,
+    tcx: &mut ToolContext<'_>,
+    log: Option<&mut SessionLog>,
+) -> Result<Result<serde_json::Value, ToolResult>, CoreError> {
+    let (hooks, cwd) = (tcx.hooks, tcx.cwd);
+    let mut ctx = tool_ctx(call, tcx, log);
+    if let Some(result) = run_pre_tool_use_hooks(&mut ctx, hooks, cwd).await? {
+        return Ok(Err(result));
+    }
+    ctx.record_decision(&Decision::Allow, &DecidedBy::Default)?;
+    Ok(Ok(ctx.arguments))
+}
+
+pub(crate) async fn execute_tool(
+    call: &ToolCall,
+    tcx: &mut ToolContext<'_>,
+    log: Option<&mut SessionLog>,
+) -> Result<ToolResult, CoreError> {
+    let (hooks, cwd, tools) = (tcx.hooks, tcx.cwd, tcx.tools);
+    let mut ctx = tool_ctx(call, tcx, log);
+    if let Some(result) = run_pre_tool_use_hooks(&mut ctx, hooks, cwd).await? {
         return Ok(result);
     }
-    // Not in the registry until sub-agents land (M8, PLAN 6.6): advertising a
-    // tool that always fails costs context on every request and invites a
-    // wasted turn (#33). A call that arrives anyway (an old session, a model
-    // that saw it before) gets a plain answer.
-    if call.name == agent::NAME {
-        return agent::unavailable(ctx);
-    }
-    match registry().iter().find(|t| t.spec().name == call.name) {
+    match registry()
+        .iter()
+        .find(|t| t.spec().name == call.name && tools.has(&call.name))
+    {
         Some(tool) => tool.execute(ctx).await,
         None => {
             ctx.record_decision(
@@ -578,16 +630,21 @@ mod tests {
 
     #[test]
     fn registry_names_are_unique_and_ordered() {
-        let names: Vec<String> = tool_specs().into_iter().map(|s| s.name).collect();
+        let names: Vec<String> = tool_specs(ToolSet::Main)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
         assert_eq!(
             names,
-            ["read", "glob", "grep", "ls", "write", "edit", "bash"]
+            [
+                "read", "glob", "grep", "ls", "write", "edit", "bash", "agent"
+            ]
         );
     }
 
     #[test]
     fn every_spec_is_an_object_schema_with_required_fields() {
-        for spec in tool_specs() {
+        for spec in tool_specs(ToolSet::Main) {
             assert_eq!(spec.parameters["type"], "object", "{}", spec.name);
             assert!(spec.parameters["required"].is_array(), "{}", spec.name);
         }

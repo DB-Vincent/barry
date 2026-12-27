@@ -14,12 +14,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{BudgetTracker, Exceeded};
 use crate::config::Config;
+use crate::context::truncate::truncate;
 use crate::hooks::Hook;
 use crate::prompt::{PromptContext, system_prompt};
 use crate::redact::Redactor;
 use crate::session::{self, EntryKind, SessionLog, decided_by_label, decision_label};
-use crate::tools::{ReadState, ToolContext, ToolResult, execute_tool, tool_specs};
-use crate::{Approver, CoreError};
+use crate::tools::agent::{NAME as AGENT_TOOL, SubAgentApprover, instructions};
+use crate::tools::{
+    ReadState, ToolContext, ToolResult, ToolSet, admit_sub_agent, execute_tool, tool_specs,
+};
+use crate::{Approver, BoxFuture, CoreError};
 
 /// Wraps a tool result for the model (PLAN 5). Kept here rather than in
 /// `tools` because it is a property of the message, not of the tool.
@@ -65,6 +69,15 @@ const KEEP_RECENT_TURNS: usize = 2;
 
 /// Compactions allowed in one `run_turn` (PLAN 6.4).
 const MAX_COMPACTIONS_PER_TURN: u64 = 3;
+
+/// Model requests a sub-agent may make (PLAN 6.6).
+const SUB_AGENT_TURNS: u64 = 20;
+
+/// The notice of a run that used all its turns.
+const TURN_LIMIT_NOTICE: &str = "turn limit reached";
+
+/// The longest answer a sub-agent hands back, in bytes.
+const MAX_SUB_AGENT_ANSWER: usize = 30_000;
 
 /// What `maybe_compact` did to the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +140,12 @@ pub struct Agent {
     budget: BudgetTracker,
     /// Files the model has read or written, for the `edit` stale check.
     reads: ReadState,
+    /// The tools offered to the model, and the only ones it can call.
+    tools: ToolSet,
+    /// Sub-agents started so far, to number them in the session log.
+    sub_agents: u32,
+    /// For a sub-agent with a session log: the id of the agent that lent it.
+    lender_id: Option<String>,
 }
 
 impl Agent {
@@ -215,6 +234,9 @@ impl Agent {
             stats: RunStats::default(),
             budget,
             reads: ReadState::default(),
+            tools: ToolSet::Main,
+            sub_agents: 0,
+            lender_id: None,
         })
     }
 
@@ -565,6 +587,189 @@ impl Agent {
     pub async fn run_turn(
         &mut self,
         user_input: &str,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason, CoreError> {
+        self.budget = BudgetTracker::new(self.cfg.budgets.clone());
+        self.stats = RunStats::default();
+        self.run_request(user_input, events, cancel).await
+    }
+
+    /// Hand a task to a sub-agent and return its answer (PLAN 6.6).
+    ///
+    /// The sub-agent borrows what must stay shared: the approvals given this
+    /// session, the budget, the totals and the session log, where its entries
+    /// carry its own id. It has its own history, so only the answer costs this
+    /// agent context. Boxed because an agent runs inside an agent here.
+    fn run_sub_agent<'a>(
+        &'a mut self,
+        call: &'a ToolCall,
+        events: &'a mut mpsc::Sender<Event>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ToolResult, CoreError>> {
+        Box::pin(async move {
+            let mut ctx = ToolContext {
+                policy: &self.policy,
+                grants: &mut self.grants,
+                unsandboxed: self.unsandboxed,
+                approver: &self.approver,
+                cancel,
+                cwd: &self.cwd,
+                hooks: &self.hooks,
+                tools: self.tools,
+                reads: &mut self.reads,
+            };
+            let arguments = match admit_sub_agent(call, &mut ctx, self.session.as_mut()).await? {
+                Ok(arguments) => arguments,
+                Err(result) => return Ok(result),
+            };
+            let task = arguments
+                .get("task")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if task.trim().is_empty() {
+                let message = "agent failed: missing task".to_string();
+                return Ok(ToolResult::new(false, message.clone(), message));
+            }
+            let allow_writes = arguments
+                .get("allow_writes")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+
+            self.sub_agents += 1;
+            let id = format!("sub-{}", self.sub_agents);
+            let mut child = self.lend_to_sub_agent(&id, allow_writes);
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut turn_limited = false;
+            let forward = async {
+                while let Some(event) = rx.next().await {
+                    let event = match event {
+                        // Its text is for this agent, and its turns are not
+                        // this run's turns: only show what it does.
+                        Event::ToolStarted {
+                            id: call,
+                            name,
+                            display,
+                        } => Event::ToolStarted {
+                            id: format!("{id}/{call}"),
+                            name,
+                            display: format!("[sub-agent] {display}"),
+                        },
+                        Event::ToolFinished {
+                            id: call,
+                            ok,
+                            display,
+                        } => Event::ToolFinished {
+                            id: format!("{id}/{call}"),
+                            ok,
+                            display: format!("[sub-agent] {display}"),
+                        },
+                        Event::Notice(text) => {
+                            turn_limited |= text == TURN_LIMIT_NOTICE;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    // A closed channel fails this agent's own next event.
+                    let _ = events.send(event).await;
+                }
+            };
+            let (stop, ()) = futures::join!(child.run_request(task, tx, cancel.clone()), forward);
+            let answer = child.last_text();
+            self.take_back(child);
+
+            let stopped = match stop {
+                Ok(StopReason::Stop) if turn_limited => "turn limit".to_string(),
+                Ok(StopReason::Stop) => {
+                    let answer = truncate(&answer, MAX_SUB_AGENT_ANSWER).into_owned();
+                    return Ok(ToolResult::new(true, answer, format!("{id} finished")));
+                }
+                Ok(StopReason::Aborted) => return Ok(ToolResult::interrupted()),
+                Ok(StopReason::ContextFull) => "context full".to_string(),
+                Ok(StopReason::BudgetExceeded(_)) => "run budget exceeded".to_string(),
+                Ok(other) => format!("{other:?}"),
+                Err(err) => err.to_string(),
+            };
+            let content = format!("[sub-agent stopped: {stopped}]\n{answer}");
+            Ok(ToolResult::new(
+                false,
+                truncate(content.trim_end(), MAX_SUB_AGENT_ANSWER).into_owned(),
+                format!("{id} stopped: {stopped}"),
+            ))
+        })
+    }
+
+    /// Build a sub-agent that holds this agent's shared state until
+    /// [`Self::take_back`].
+    fn lend_to_sub_agent(&mut self, id: &str, allow_writes: bool) -> Self {
+        let mut session = self.session.take();
+        let lender_id = session.as_mut().map(|log| log.set_agent_id(id));
+        Self {
+            cfg: Config {
+                max_turns: self.cfg.max_turns.min(SUB_AGENT_TURNS),
+                ..self.cfg.clone()
+            },
+            provider: self.provider.clone(),
+            approver: Arc::new(SubAgentApprover(self.approver.clone())),
+            policy: self.policy.clone(),
+            grants: std::mem::take(&mut self.grants),
+            unsandboxed: self.unsandboxed,
+            cwd: self.cwd.clone(),
+            history: Vec::new(),
+            system_prompt: format!("{}\n\n{}", self.system_prompt, instructions(allow_writes)),
+            context_window: self.context_window,
+            compactions: 0,
+            last_usage: None,
+            last_input_tokens: 0,
+            last_output_tokens: 0,
+            bytes_at_response: 0,
+            session,
+            session_warned: self.session_warned,
+            redactor: Redactor::from_env(),
+            hooks: std::mem::take(&mut self.hooks),
+            stats: std::mem::take(&mut self.stats),
+            budget: std::mem::replace(
+                &mut self.budget,
+                BudgetTracker::new(self.cfg.budgets.clone()),
+            ),
+            reads: ReadState::default(),
+            tools: ToolSet::SubAgent { allow_writes },
+            sub_agents: 0,
+            lender_id,
+        }
+    }
+
+    fn take_back(&mut self, child: Self) {
+        self.session = child.session;
+        if let (Some(log), Some(id)) = (&mut self.session, &child.lender_id) {
+            log.set_agent_id(id);
+        }
+        self.session_warned = child.session_warned;
+        self.grants = child.grants;
+        self.hooks = child.hooks;
+        self.stats = child.stats;
+        self.budget = child.budget;
+    }
+
+    /// The last text the model wrote.
+    fn last_text(&self) -> String {
+        self.history
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant {
+                    content: Some(text),
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The turn loop for one request, within the current budget and totals.
+    async fn run_request(
+        &mut self,
+        user_input: &str,
         mut events: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<StopReason, CoreError> {
@@ -576,9 +781,7 @@ impl Agent {
             message: user_message,
         });
 
-        let tools = tool_specs(); // read, glob, grep, ls, write, edit, bash
-        self.budget = BudgetTracker::new(self.cfg.budgets.clone());
-        self.stats = RunStats::default();
+        let tools = tool_specs(self.tools);
 
         for _turn in 0..self.cfg.max_turns {
             if let Some(exceeded) = self.budget.exceeded() {
@@ -745,20 +948,25 @@ impl Agent {
                                         .map_err(|_| CoreError::ChannelClosed)?;
 
                                     // A tool error is a result, not a turn failure.
-                                    let mut ctx = ToolContext {
-                                        policy: &mut self.policy,
-                                        grants: &mut self.grants,
-                                        unsandboxed: self.unsandboxed,
-                                        approver: &self.approver,
-                                        cancel: &cancel,
-                                        cwd: &self.cwd,
-                                        hooks: &self.hooks,
-                                        reads: &mut self.reads,
-                                    };
-                                    let result =
-                                        execute_tool(call, &mut ctx, self.session.as_mut())
-                                            .await
-                                            .unwrap_or_else(|err| ToolResult::internal_error(&err));
+                                    let result = if call.name == AGENT_TOOL
+                                        && self.tools == ToolSet::Main
+                                    {
+                                        self.run_sub_agent(call, &mut events, &cancel).await
+                                    } else {
+                                        let mut ctx = ToolContext {
+                                            policy: &mut self.policy,
+                                            grants: &mut self.grants,
+                                            unsandboxed: self.unsandboxed,
+                                            approver: &self.approver,
+                                            cancel: &cancel,
+                                            cwd: &self.cwd,
+                                            hooks: &self.hooks,
+                                            tools: self.tools,
+                                            reads: &mut self.reads,
+                                        };
+                                        execute_tool(call, &mut ctx, self.session.as_mut()).await
+                                    }
+                                    .unwrap_or_else(|err| ToolResult::internal_error(&err));
                                     self.budget.add_bash(result.bash_time);
                                     if result.denied {
                                         self.stats.denied_actions += 1;
@@ -837,7 +1045,7 @@ impl Agent {
 
         // PLAN 5: the limit is a normal stop with a notice, not an error.
         // The CLI turns this notice into exit code 3 (BC-2.10).
-        let notice = "turn limit reached".to_string();
+        let notice = TURN_LIMIT_NOTICE.to_string();
         events
             .send(Event::Notice(notice.clone()))
             .await
