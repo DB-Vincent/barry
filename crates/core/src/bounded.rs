@@ -8,7 +8,8 @@
 //! reading a stream once it has passed the capture limit.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::context::truncate::{HEAD_BYTES, TAIL_BYTES, truncation_marker};
@@ -24,6 +25,9 @@ pub(crate) const READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// Bytes of one bash stream captured before the command is killed.
 pub(crate) const STREAM_LIMIT: u64 = 8 * 1024 * 1024;
 
+/// The most text one line range returns.
+const MAX_RANGE_BYTES: usize = HEAD_BYTES + TAIL_BYTES;
+
 /// The window size used when reading a chunk of a file.
 const CHUNK: usize = 64 * 1024;
 
@@ -33,6 +37,10 @@ pub(crate) enum ReadError {
     /// The file is above [`READ_LIMIT`], so it was not read at all.
     TooLarge {
         len: u64,
+    },
+    /// The first line asked for is after the last line.
+    PastEnd {
+        lines: u64,
     },
     Io(io::Error),
 }
@@ -51,6 +59,7 @@ impl std::fmt::Display for ReadError {
                 "{len} bytes is over the {READ_LIMIT}-byte read limit; \
                  inspect it with bash (head, tail, grep) instead"
             ),
+            Self::PastEnd { lines } => write!(f, "the file has only {lines} lines"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -102,6 +111,59 @@ pub(crate) fn read_numbered(path: &Path) -> Result<String, ReadError> {
     let cut = len.saturating_sub(shown);
 
     Ok(format!("{head}\n{}\n{tail}", truncation_marker(cut, len)))
+}
+
+/// Read up to `limit` lines from line `offset` (counted from 1), numbered.
+///
+/// The text is bounded like any other tool output, so long lines can end the
+/// part early. When lines are left, the last line says how many and where to
+/// go on.
+pub(crate) fn read_lines(path: &Path, offset: u64, limit: u64) -> Result<String, ReadError> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > READ_LIMIT {
+        return Err(ReadError::TooLarge { len });
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut out = String::new();
+    let mut line = Vec::new();
+    let mut number = 0;
+    let mut next = None;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        number += 1;
+        if number < offset || next.is_some() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n').trim_end_matches('\r');
+        let numbered = format!("{number}: {text}\n");
+        if number - offset >= limit || out.len() + numbered.len() > MAX_RANGE_BYTES {
+            // One line that is too long by itself still shows its start.
+            if out.is_empty() {
+                out = first_bytes(&numbered, MAX_RANGE_BYTES);
+                out.push_str(" [line cut]\n");
+                next = Some(number + 1);
+            } else {
+                next = Some(number);
+            }
+            continue;
+        }
+        out.push_str(&numbered);
+    }
+
+    if number < offset && !(number == 0 && offset == 1) {
+        return Err(ReadError::PastEnd { lines: number });
+    }
+    if let Some(next) = next.filter(|next| *next <= number) {
+        let left = number - next + 1;
+        let _ = write!(out, "[file has {left} more lines; use offset={next}]");
+    }
+    Ok(out.trim_end_matches('\n').to_string())
 }
 
 /// Read at most `max` bytes starting at `start`.
@@ -317,6 +379,58 @@ mod tests {
             "bounded output, got {} bytes",
             text.len()
         );
+    }
+
+    #[test]
+    fn a_range_shows_the_middle_of_a_large_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.txt");
+        let body: String = (1..=40_000).map(|n| format!("line {n}\r\n")).collect();
+        std::fs::write(&path, &body).unwrap();
+
+        assert_eq!(
+            read_lines(&path, 20_000, 2).unwrap(),
+            "20000: line 20000\n20001: line 20001\n[file has 19999 more lines; use offset=20002]"
+        );
+        assert_eq!(
+            read_lines(&path, 40_000, 2_000).unwrap(),
+            "40000: line 40000"
+        );
+        assert!(matches!(
+            read_lines(&path, 40_001, 1),
+            Err(ReadError::PastEnd { lines: 40_000 })
+        ));
+    }
+
+    #[test]
+    fn a_range_follows_its_own_offsets_through_the_whole_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wide.txt");
+        // Long lines hit the byte limit first, and one never fits.
+        let mut lines: Vec<String> = (0..60).map(|n| format!("{n}{}", "x".repeat(900))).collect();
+        lines[30] = "y".repeat(3 * MAX_RANGE_BYTES);
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let mut offset = 1;
+        let mut seen = 0;
+        loop {
+            let text = read_lines(&path, offset, 2_000).unwrap();
+            assert!(text.len() < MAX_RANGE_BYTES + 200);
+            seen += text.lines().filter(|line| !line.starts_with('[')).count();
+            let Some((_, next)) = text.rsplit_once("use offset=") else {
+                break;
+            };
+            offset = next.trim_end_matches(']').parse().unwrap();
+        }
+        assert_eq!(seen, 60);
+    }
+
+    #[test]
+    fn a_range_of_an_empty_file_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("empty.txt");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read_lines(&path, 1, 10).unwrap(), "");
     }
 
     #[test]
