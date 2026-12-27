@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::retry::send_with_retry;
-use crate::sse::{SseEvent, SseParser, parse_event_block};
+use crate::sse::{CLOSED_EARLY, SseEvent, SseParser, parse_event_block};
 use crate::{LlmError, LlmEvent, LlmRequest, Provider};
 
 /// Value of the `anthropic-version` header.
@@ -229,8 +229,9 @@ async fn run_stream(
                     }
                     Ok(None) => {
                         let blocks = parser.flush();
-                        process_blocks(&blocks, &mut state, &mut tx).await?;
-                        send_event(&mut tx, state.finish(None)).await?;
+                        let ended = process_blocks(&blocks, &mut state, &mut tx).await?;
+                        let cut = (!ended).then(|| StopReason::Error(CLOSED_EARLY.to_string()));
+                        send_event(&mut tx, state.finish(cut)).await?;
                         return Ok(());
                     }
                 }
@@ -520,7 +521,7 @@ impl AnthropicState {
     /// Consume the state and produce the single terminal `Done` event.
     /// `forced` overrides the server's stop reason (cancellation, timeout...).
     pub(crate) fn finish(self, forced: Option<StopReason>) -> LlmEvent {
-        let tool_calls: Vec<ToolCall> = self
+        let mut tool_calls: Vec<ToolCall> = self
             .blocks
             .into_values()
             .filter_map(|block| match block {
@@ -547,6 +548,10 @@ impl AnthropicState {
 
         let error = self.error.map(StopReason::Error);
         let mut stop = forced.or(error).or(self.stop).unwrap_or(StopReason::Stop);
+        // As in `StreamState::finish`: a cut call must not run.
+        if matches!(stop, StopReason::Error(_)) {
+            tool_calls.clear();
+        }
         if stop == StopReason::Stop && !tool_calls.is_empty() {
             stop = StopReason::ToolCalls;
         }

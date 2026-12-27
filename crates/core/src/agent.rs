@@ -555,7 +555,11 @@ impl Agent {
         let mut summary = String::new();
         while let Some(event) = stream.next().await {
             let event = event?;
-            if let LlmEvent::Done { message, .. } = event {
+            if let LlmEvent::Done { message, stop, .. } = event {
+                // Half a summary must not replace the conversation.
+                if let StopReason::Error(message) = stop {
+                    return Err(CoreError::Provider(message));
+                }
                 if let Message::User { content } | Message::Tool { content, .. } = message {
                     summary = content;
                 } else if let Message::Assistant {
@@ -905,6 +909,9 @@ impl Agent {
                                     .await
                                     .map_err(|_| CoreError::ChannelClosed)?;
                                 return Ok(StopReason::Aborted);
+                            }
+                            StopReason::Error(message) => {
+                                return Err(CoreError::Provider(message));
                             }
                             _ => return Err(CoreError::Provider("unexpected stop reason".into())),
                         }
