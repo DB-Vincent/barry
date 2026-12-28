@@ -28,6 +28,11 @@ time = { workspace = true }
 tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "io-util", "fs", "signal", "sync"] }
 
+# `_NSGetEnviron` is macOS-only; keeping libc out of the unconditional
+# dependency list matches crates/sandbox/Cargo.toml.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 barry-testkit = { workspace = true }
 insta = { workspace = true }
